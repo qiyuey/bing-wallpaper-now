@@ -286,6 +286,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 7.0.0",
+ "hex",
  "image",
  "indexmap 2.14.2",
  "log",
@@ -298,6 +299,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sys-locale",
  "tauri",
  "tauri-build",
@@ -309,6 +311,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-store",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]

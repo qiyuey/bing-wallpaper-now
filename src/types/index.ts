@@ -7,6 +7,7 @@ export interface LocalWallpaperRaw {
   l: string; // copyright_link
   d: string; // end_date
   u?: string; // urlbase (可选)
+  file_name?: string;
 }
 
 /**
@@ -18,6 +19,7 @@ export interface LocalWallpaper {
   copyright_link: string;
   end_date: string;
   urlbase?: string;
+  file_name?: string;
 }
 
 /**
@@ -39,6 +41,7 @@ export function normalizeWallpaper(raw: LocalWallpaperRaw): LocalWallpaper {
     copyright_link: raw.l,
     end_date: raw.d,
     urlbase: raw.u,
+    file_name: raw.file_name,
   };
 }
 
@@ -54,12 +57,12 @@ export function normalizeWallpapers(
 /**
  * 获取壁纸的文件路径
  * @param wallpaperDirectory - 壁纸存储目录（完整路径）
- * @param endDate - 壁纸的结束日期（YYYYMMDD 格式）
+ * @param wallpaper - 壁纸元数据与后端生成的文件名
  * @returns 壁纸文件的完整路径（使用正斜杠，适配 convertFileSrc）
  */
 export function getWallpaperFilePath(
   wallpaperDirectory: string,
-  endDate: string,
+  wallpaper: LocalWallpaper,
 ): string {
   // 如果目录为空，返回空字符串（让调用方处理）
   if (!wallpaperDirectory || wallpaperDirectory.trim() === "") {
@@ -67,8 +70,10 @@ export function getWallpaperFilePath(
   }
 
   // 验证 endDate 格式（必须是 YYYYMMDD 格式的 8 位数字）
-  if (!/^\d{8}$/.test(endDate)) {
-    console.warn(`Invalid endDate format: ${endDate}, expected YYYYMMDD`);
+  if (!/^\d{8}$/.test(wallpaper.end_date)) {
+    console.warn(
+      `Invalid endDate format: ${wallpaper.end_date}, expected YYYYMMDD`,
+    );
     return "";
   }
 
@@ -81,7 +86,8 @@ export function getWallpaperFilePath(
     ? normalizedDir.slice(0, -1)
     : normalizedDir;
 
-  return `${cleanDir}/${endDate}.jpg`;
+  const filename = wallpaper.file_name ?? `${wallpaper.end_date}.jpg`;
+  return `${cleanDir}/${filename}`;
 }
 
 /**

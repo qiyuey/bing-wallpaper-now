@@ -29,7 +29,7 @@ struct ImageCopyResult {
 
 /// 复制壁纸图片文件（仅复制目标目录中不存在的文件）
 ///
-/// 识别 YYYYMMDD.jpg 和 YYYYMMDDr.jpg 格式的壁纸文件，
+/// 识别按图片标识或日期命名的壁纸文件，
 /// 使用 atomic copy（先写临时文件再 rename）确保数据完整性。
 async fn copy_wallpaper_images(
     source_dir: &Path,
@@ -52,15 +52,8 @@ async fn copy_wallpaper_images(
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
 
-        if !name.ends_with(".jpg") {
+        if !storage::is_wallpaper_filename(&name) {
             continue;
-        }
-        let stem = name
-            .strip_suffix("r.jpg")
-            .or_else(|| name.strip_suffix(".jpg"));
-        match stem {
-            Some(s) if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) => {}
-            _ => continue,
         }
 
         let target_file = target_dir.join(&*name);

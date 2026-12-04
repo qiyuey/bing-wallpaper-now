@@ -56,7 +56,7 @@ pub(crate) async fn set_desktop_wallpaper(
         let dir = state.wallpaper_directory.lock().await.clone();
         (mkt, dir)
     };
-    let set_end_date = path
+    let selected_stem = path
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|filename| filename.strip_suffix(".jpg"))
@@ -132,7 +132,7 @@ pub(crate) async fn set_desktop_wallpaper(
                 target_for_spawn.to_string_lossy().to_string(),
             );
 
-            if let Some(set_end_date) = set_end_date
+            if let Some(selected_stem) = selected_stem
                 && let Ok(latest_wallpapers) =
                     storage::get_local_wallpapers(&wallpaper_dir_for_record, &mkt_code).await
                 && let Some(latest) = latest_wallpapers.first()
@@ -147,7 +147,7 @@ pub(crate) async fn set_desktop_wallpaper(
                 } else {
                     info!(target: "wallpaper",
                         "已记录用户手动设置时的最新壁纸：mkt={}, 设置壁纸={}, 当时最新壁纸={}",
-                        mkt_code, set_end_date, latest.end_date);
+                        mkt_code, selected_stem, latest.end_date);
                 }
             }
         }
@@ -185,12 +185,20 @@ pub(crate) async fn get_current_wallpaper_path(
     }
 }
 
+/// Keep the API's derived filename out of the persistent index.
+#[derive(serde::Serialize)]
+pub(crate) struct WallpaperListEntry {
+    #[serde(flatten)]
+    wallpaper: LocalWallpaper,
+    file_name: String,
+}
+
 /// 获取已下载的壁纸列表
 #[tauri::command]
 pub(crate) async fn get_local_wallpapers(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<Vec<LocalWallpaper>, String> {
+) -> Result<Vec<WallpaperListEntry>, String> {
     let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
 
     let mkt = get_effective_mkt(&state).await;
@@ -298,8 +306,8 @@ pub(crate) async fn get_local_wallpapers(
 
     let mut missing_wallpapers = Vec::new();
     for wallpaper in &wallpapers {
-        let path = storage::get_wallpaper_path(&wallpaper_dir, &wallpaper.end_date);
-        if !path.exists() {
+        let path = storage::get_wallpaper_path(&wallpaper_dir, wallpaper, false);
+        if !path.is_file() && !wallpaper.urlbase.is_empty() {
             warn!(target: "commands", "壁纸文件不存在，将触发重新下载: {}", path.display());
             missing_wallpapers.push(wallpaper.clone());
         }
@@ -323,5 +331,11 @@ pub(crate) async fn get_local_wallpapers(
         });
     }
 
-    Ok(wallpapers)
+    Ok(wallpapers
+        .into_iter()
+        .map(|wallpaper| WallpaperListEntry {
+            file_name: storage::wallpaper_filename(&wallpaper, false),
+            wallpaper,
+        })
+        .collect())
 }

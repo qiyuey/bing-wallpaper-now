@@ -67,7 +67,7 @@ function App() {
 
     const first = localWallpapers[0];
     if (!first || !wallpaperDirectory) return null;
-    const filePath = getWallpaperFilePath(wallpaperDirectory, first.end_date);
+    const filePath = getWallpaperFilePath(wallpaperDirectory, first);
     if (!filePath) return null;
 
     return toAssetUrl(filePath);
@@ -224,16 +224,13 @@ function App() {
   const handleSetWallpaper = async (wallpaper: LocalWallpaper) => {
     try {
       // 动态生成 file_path
-      let filePath = getWallpaperFilePath(
-        wallpaperDirectory,
-        wallpaper.end_date,
-      );
+      let filePath = getWallpaperFilePath(wallpaperDirectory, wallpaper);
 
       // 如果路径为空，说明目录还未加载完成，重新获取目录
       if (!filePath || filePath.trim() === "") {
         const dir = await invoke<string>("get_wallpaper_directory");
         setWallpaperDirectory(dir);
-        filePath = getWallpaperFilePath(dir, wallpaper.end_date);
+        filePath = getWallpaperFilePath(dir, wallpaper);
         if (!filePath || filePath.trim() === "") {
           throw new Error(t("wallpaperDirectoryError"));
         }
