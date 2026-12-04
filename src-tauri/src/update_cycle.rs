@@ -179,7 +179,9 @@ async fn apply_latest_wallpaper_if_needed(app: &AppHandle, state: &AppState, wal
         let path = storage::get_wallpaper_path(wallpaper_dir, &first.end_date);
 
         // 检测屏幕方向，获取竖屏壁纸路径
-        let screen_orientations = wallpaper_manager::get_screen_orientations();
+        let screen_orientations = wallpaper_manager::get_screen_orientations(app, true)
+            .await
+            .unwrap_or_default();
         let has_portrait_screen = screen_orientations.iter().any(|s| s.is_portrait);
         let portrait_path = if has_portrait_screen {
             let portrait_file = wallpaper_dir.join(format!("{}r.jpg", first.end_date));
@@ -192,13 +194,9 @@ async fn apply_latest_wallpaper_if_needed(app: &AppHandle, state: &AppState, wal
             None
         };
 
-        // 检查当前壁纸是否已经是目标壁纸
-        let current_path_guard = state.current_wallpaper_path.lock().await;
-        let needs_set = current_path_guard
-            .as_ref()
-            .map(|p| p != &path)
-            .unwrap_or(true);
-        drop(current_path_guard);
+        // On macOS, the cached path does not describe the state of every display.
+        let needs_set = cfg!(target_os = "macos")
+            || state.current_wallpaper_path.lock().await.as_deref() != Some(path.as_path());
 
         if needs_set {
             // 如果文件不存在，尝试按需下载
@@ -236,22 +234,25 @@ async fn apply_latest_wallpaper_if_needed(app: &AppHandle, state: &AppState, wal
                 }
             }
 
-            if let Err(e) = wallpaper_manager::set_wallpaper(&path, portrait_path.as_deref()) {
+            if let Err(e) =
+                wallpaper_manager::set_wallpaper(app, &path, portrait_path.as_deref()).await
+            {
                 error!(target: "update", "设置壁纸失败: {e}");
             } else {
                 let mut current_path = state.current_wallpaper_path.lock().await;
+                let changed = current_path.as_deref() != Some(path.as_path());
                 *current_path = Some(path.clone());
                 drop(current_path);
 
-                let _ = app.emit(
-                    "current-wallpaper-changed",
-                    path.to_string_lossy().to_string(),
-                );
+                if changed {
+                    let _ = app.emit(
+                        "current-wallpaper-changed",
+                        path.to_string_lossy().to_string(),
+                    );
+                }
             }
         }
     }
-    // app 参数保留用于未来可能的扩展（如发送事件通知）
-    let _ = app;
 }
 
 /// 带重试的 Bing 图片获取
@@ -502,7 +503,9 @@ pub(crate) async fn run_update_cycle_internal(app: &AppHandle, force_update: boo
 
         let is_first_launch = existing_wallpapers.is_empty();
 
-        let screen_orientations = wallpaper_manager::get_screen_orientations();
+        let screen_orientations = wallpaper_manager::get_screen_orientations(app, true)
+            .await
+            .unwrap_or_default();
         let has_portrait_screen = screen_orientations.iter().any(|s| s.is_portrait);
         let latest_wallpaper_for_portrait = if has_portrait_screen && !metadata_list.is_empty() {
             Some(metadata_list[0].clone())

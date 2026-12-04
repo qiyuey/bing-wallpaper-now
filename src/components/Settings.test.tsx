@@ -151,6 +151,30 @@ describe("Settings", () => {
     });
   });
 
+  it("defaults to all displays on macOS and saves the primary-display choice", async () => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get");
+    userAgent.mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    try {
+      renderWithTheme(<Settings onClose={mockOnClose} />);
+
+      const checkbox = await screen.findByRole("checkbox", {
+        name: "在所有显示器上设置壁纸",
+      });
+      expect(checkbox).toBeChecked();
+      fireEvent.click(checkbox);
+
+      await waitFor(() => {
+        expect(mockUpdateSettings).toHaveBeenCalledWith(
+          expect.objectContaining({ apply_to_all_displays: false }),
+        );
+      });
+    } finally {
+      userAgent.mockRestore();
+    }
+  });
+
   it("should toggle new-wallpaper notification checkbox", async () => {
     renderWithTheme(<Settings onClose={mockOnClose} />);
 

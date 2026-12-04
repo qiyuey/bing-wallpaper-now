@@ -63,7 +63,9 @@ pub(crate) async fn set_desktop_wallpaper(
         .map(|s| s.to_string());
 
     tauri::async_runtime::spawn(async move {
-        let screen_orientations = wallpaper_manager::get_screen_orientations();
+        let screen_orientations = wallpaper_manager::get_screen_orientations(&app_clone, true)
+            .await
+            .unwrap_or_default();
         let has_portrait_screen = screen_orientations.iter().any(|s| s.is_portrait);
 
         let base_dir = target_for_spawn.parent().unwrap_or(Path::new(""));
@@ -117,8 +119,12 @@ pub(crate) async fn set_desktop_wallpaper(
             }
         }
 
-        if let Err(e) =
-            wallpaper_manager::set_wallpaper(&target_for_spawn, portrait_path.as_deref())
+        if let Err(e) = wallpaper_manager::set_wallpaper(
+            &app_clone,
+            &target_for_spawn,
+            portrait_path.as_deref(),
+        )
+        .await
         {
             error!(target: "wallpaper", "设置壁纸失败: {e}");
         } else {
@@ -159,9 +165,10 @@ pub(crate) async fn set_desktop_wallpaper(
 /// 获取系统当前桌面壁纸路径。
 #[tauri::command]
 pub(crate) async fn get_current_wallpaper_path(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    match wallpaper_manager::get_current_wallpaper_path() {
+    match wallpaper_manager::get_current_wallpaper_path(&app).await {
         Ok(Some(path)) => {
             let mut current_path = state.current_wallpaper_path.lock().await;
             *current_path = Some(path.clone());

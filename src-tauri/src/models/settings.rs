@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub auto_update: bool,
+    /// 在 macOS 上将壁纸应用到所有显示器。
+    #[serde(default = "default_apply_to_all_displays")]
+    pub apply_to_all_displays: bool,
     /// 检测到新的每日壁纸时发送系统通知。
     #[serde(default)]
     pub new_wallpaper_notification: bool,
@@ -27,6 +30,10 @@ pub struct AppSettings {
     pub mkt: String,
 }
 
+fn default_apply_to_all_displays() -> bool {
+    true
+}
+
 /// 默认主题设置
 fn default_theme() -> String {
     "system".to_string()
@@ -46,6 +53,7 @@ impl Default for AppSettings {
         let mkt = resolved.clone(); // mkt 默认跟随 resolved_language
         Self {
             auto_update: true,
+            apply_to_all_displays: default_apply_to_all_displays(),
             new_wallpaper_notification: false,
             save_directory: None,
             launch_at_startup: false,
@@ -98,6 +106,7 @@ mod tests {
     fn test_app_settings_default() {
         let settings = AppSettings::default();
         assert!(settings.auto_update);
+        assert!(settings.apply_to_all_displays);
         assert!(!settings.new_wallpaper_notification);
         assert_eq!(settings.save_directory, None);
         assert!(!settings.launch_at_startup);
@@ -107,6 +116,7 @@ mod tests {
     fn test_app_settings_serialization() {
         let settings = AppSettings {
             auto_update: false,
+            apply_to_all_displays: false,
             new_wallpaper_notification: true,
             save_directory: Some("/custom/path".to_string()),
             launch_at_startup: true,
@@ -120,6 +130,7 @@ mod tests {
         let deserialized: AppSettings = serde_json::from_str(&json).unwrap();
 
         assert_eq!(deserialized.auto_update, settings.auto_update);
+        assert!(!deserialized.apply_to_all_displays);
         assert_eq!(
             deserialized.new_wallpaper_notification,
             settings.new_wallpaper_notification
@@ -145,6 +156,7 @@ mod tests {
 
         let settings: AppSettings = serde_json::from_str(json).unwrap();
         assert!(settings.auto_update);
+        assert!(settings.apply_to_all_displays);
         assert!(!settings.new_wallpaper_notification);
         assert_eq!(settings.theme, "system");
         assert_eq!(settings.language, "zh-CN");
@@ -157,6 +169,7 @@ mod tests {
     fn test_app_settings_normalize_language() {
         let base = AppSettings {
             auto_update: true,
+            apply_to_all_displays: true,
             new_wallpaper_notification: false,
             save_directory: None,
             launch_at_startup: false,
@@ -216,6 +229,7 @@ mod tests {
     fn test_app_settings_compute_resolved_language() {
         let mut settings = AppSettings {
             auto_update: true,
+            apply_to_all_displays: true,
             new_wallpaper_notification: false,
             save_directory: None,
             launch_at_startup: false,
@@ -248,6 +262,7 @@ mod tests {
     fn test_app_settings_normalize_mkt() {
         let mut settings = AppSettings {
             auto_update: true,
+            apply_to_all_displays: true,
             new_wallpaper_notification: false,
             save_directory: None,
             launch_at_startup: false,
