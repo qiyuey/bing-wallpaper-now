@@ -58,6 +58,21 @@ describe("WallpaperCard", () => {
     expect(screen.getByText("测试地点")).toBeInTheDocument();
   });
 
+  it("hides the generic Info heading and keeps the description", () => {
+    renderWithI18n(
+      <WallpaperCard
+        wallpaper={{ ...mockWallpaper, title: "Info" }}
+        onSetWallpaper={mockOnSetWallpaper}
+        wallpaperDirectory={mockWallpaperDirectory}
+      />,
+    );
+
+    expect(
+      screen.queryByRole("heading", { name: "Info" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("测试地点")).toBeInTheDocument();
+  });
+
   it("should render wallpaper image", () => {
     renderWithI18n(
       <WallpaperCard

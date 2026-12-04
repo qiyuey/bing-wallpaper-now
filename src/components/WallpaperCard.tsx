@@ -116,14 +116,14 @@ export const WallpaperCard = memo(
 
     // 解析标题和副标题（使用 useMemo 缓存结果）
     const { title, subtitle } = useMemo(() => {
-      const title = wallpaper.title;
+      const title = wallpaper.title.trim();
       const copyright = wallpaper.copyright;
 
       // 从 copyright 中提取括号外的内容作为副标题
       const match = copyright.match(/^([^(]+?)(?:\s*\(([^)]+)\))?$/);
       const subtitle = match ? match[1].trim() : copyright;
 
-      return { title, subtitle };
+      return { title: title.toLowerCase() === "info" ? "" : title, subtitle };
     }, [wallpaper.title, wallpaper.copyright]);
 
     // 将本地文件路径转换为前端可访问的 URL（使用 useMemo 缓存）
@@ -179,7 +179,7 @@ export const WallpaperCard = memo(
                   <img
                     key={`${filePath}-${retryCount}`}
                     src={imageUrl}
-                    alt={title}
+                    alt={title || subtitle}
                     className={styles.image}
                     onLoad={handleImageLoad}
                     onError={handleImageError}
@@ -217,7 +217,7 @@ export const WallpaperCard = memo(
             </div>
           </div>
           <div className={styles.info}>
-            <h3 className={styles.title}>{title}</h3>
+            {title && <h3 className={styles.title}>{title}</h3>}
             {subtitle && (
               <p className={styles.subtitle} title={subtitle}>
                 {subtitle}
