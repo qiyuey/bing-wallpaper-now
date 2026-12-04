@@ -18,27 +18,10 @@ pub(crate) async fn redownload_missing_wallpapers(
     info!(target: "commands", "开始重新下载 {} 张缺失的壁纸", missing_wallpapers.len());
 
     for wallpaper in missing_wallpapers {
-        // 如果 urlbase 为空，无法重新下载
-        if wallpaper.urlbase.is_empty() {
-            warn!(target: "commands", "壁纸缺少 urlbase 信息，无法重新下载: {}", wallpaper.end_date);
-            continue;
-        }
-
-        // 构建完整的图片 URL
-        let image_url = bing_api::get_wallpaper_url(&wallpaper.urlbase, "UHD");
-
-        // 构建保存路径（使用 end_date，因为文件名使用 end_date）
-        let save_path = wallpaper_dir.join(format!("{}.jpg", wallpaper.end_date));
-
-        match download_manager::download_image(&image_url, &save_path).await {
-            Ok(()) => {
-                info!(target: "commands", "成功重新下载壁纸: {}", save_path.display());
-                // 发送事件通知前端
-                let _ = app.emit("image-downloaded", &wallpaper.end_date);
-            }
-            Err(e) => {
-                error!(target: "commands", "重新下载壁纸失败 {}: {}", wallpaper.end_date, e);
-            }
+        if let Err(e) =
+            download_manager::ensure_wallpaper_image(&app, &wallpaper_dir, &wallpaper, false).await
+        {
+            error!(target: "commands", "重新下载壁纸失败 {}: {e}", wallpaper.end_date);
         }
     }
 }
@@ -176,63 +159,30 @@ async fn apply_latest_wallpaper_if_needed(app: &AppHandle, state: &AppState, wal
             return;
         }
 
-        let path = storage::get_wallpaper_path(wallpaper_dir, &first.end_date);
-
-        // 检测屏幕方向，获取竖屏壁纸路径
-        let screen_orientations = wallpaper_manager::get_screen_orientations();
-        let has_portrait_screen = screen_orientations.iter().any(|s| s.is_portrait);
-        let portrait_path = if has_portrait_screen {
-            let portrait_file = wallpaper_dir.join(format!("{}r.jpg", first.end_date));
-            if portrait_file.exists() {
-                Some(portrait_file)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // 检查当前壁纸是否已经是目标壁纸
-        let current_path_guard = state.current_wallpaper_path.lock().await;
-        let needs_set = current_path_guard
-            .as_ref()
-            .map(|p| p != &path)
-            .unwrap_or(true);
-        drop(current_path_guard);
+        let path = storage::get_wallpaper_path(wallpaper_dir, first, false);
+        let needs_set =
+            state.current_wallpaper_path.lock().await.as_deref() != Some(path.as_path());
 
         if needs_set {
-            // 如果文件不存在，尝试按需下载
-            if !path.exists() {
-                info!(
-                    target: "update",
-                    "最新壁纸文件不存在，尝试按需下载: {}",
-                    path.display()
-                );
-                if let Err(e) =
-                    download_manager::download_wallpaper_if_needed(&path, wallpaper_dir, app).await
-                {
-                    error!(target: "update", "按需下载壁纸失败: {e}，跳过设置壁纸");
-                    return; // 下载失败，不设置壁纸
-                }
+            if let Err(e) =
+                download_manager::ensure_wallpaper_image(app, wallpaper_dir, first, false).await
+            {
+                error!(target: "update", "按需下载壁纸失败: {e}，跳过设置壁纸");
+                return;
             }
 
-            // 如果竖屏壁纸不存在，尝试按需下载
-            if let Some(ref portrait_file) = portrait_path
-                && !portrait_file.exists()
-            {
-                info!(
-                    target: "update",
-                    "竖屏壁纸文件不存在，尝试按需下载: {}",
-                    portrait_file.display()
-                );
-                if let Err(e) = download_manager::download_wallpaper_if_needed(
-                    portrait_file,
-                    wallpaper_dir,
-                    app,
-                )
-                .await
+            let has_portrait_screen = wallpaper_manager::get_screen_orientations()
+                .iter()
+                .any(|screen| screen.is_portrait);
+            let mut portrait_path = None;
+            if has_portrait_screen {
+                match download_manager::ensure_wallpaper_image(app, wallpaper_dir, first, true)
+                    .await
                 {
-                    warn!(target: "update", "按需下载竖屏壁纸失败: {e}，将仅设置横屏壁纸");
+                    Ok(path) => portrait_path = Some(path),
+                    Err(e) => {
+                        warn!(target: "update", "按需下载竖屏壁纸失败: {e}，将仅设置横屏壁纸")
+                    }
                 }
             }
 
@@ -316,25 +266,20 @@ async fn notify_new_wallpaper(
     resolved_language: &str,
 ) -> Result<(), String> {
     let content = notification::build_wallpaper_notification_content(wallpaper, resolved_language);
-    let wallpaper_path = storage::get_wallpaper_path(wallpaper_dir, &wallpaper.end_date);
-    let mut image_path = wallpaper_path.exists().then_some(wallpaper_path.clone());
-
-    if image_path.is_none() && !wallpaper.urlbase.is_empty() {
-        let image_url = bing_api::get_wallpaper_url(&wallpaper.urlbase, "UHD");
-        match download_manager::download_image(&image_url, &wallpaper_path).await {
-            Ok(()) => {
-                image_path = Some(wallpaper_path);
-                let _ = app.emit("image-downloaded", &wallpaper.end_date);
-            }
-            Err(e) => {
-                warn!(
-                    target: "notification",
-                    "新壁纸通知图片下载失败，将发送文本通知: {}",
-                    e
-                );
-            }
+    let image_path = match download_manager::ensure_wallpaper_image(
+        app,
+        wallpaper_dir,
+        wallpaper,
+        false,
+    )
+    .await
+    {
+        Ok(path) => Some(path),
+        Err(e) => {
+            warn!(target: "notification", "新壁纸通知图片下载失败，将发送文本通知: {e}");
+            None
         }
-    }
+    };
 
     notification::send_system_notification(
         app.clone(),
@@ -545,48 +490,26 @@ pub(crate) async fn run_update_cycle_internal(app: &AppHandle, force_update: boo
             }
         }
 
-        if let Some(ref latest_wallpaper) = latest_wallpaper_for_portrait
-            && !latest_wallpaper.urlbase.is_empty()
-        {
-            let portrait_file_path = dir.join(format!("{}r.jpg", latest_wallpaper.end_date));
-
-            if !portrait_file_path.exists() {
-                let portrait_url =
-                    bing_api::get_wallpaper_url(&latest_wallpaper.urlbase, "1080x1920");
-                let end_date = latest_wallpaper.end_date.clone();
-                info!(
-                    target: "update",
-                    "检测到竖屏显示器，开始下载竖屏壁纸: {}",
-                    portrait_file_path.display()
-                );
-
-                let app_clone = app.clone();
-                let portrait_path_clone = portrait_file_path.clone();
-                tauri::async_runtime::spawn(async move {
-                    match download_manager::download_image(&portrait_url, &portrait_path_clone)
-                        .await
-                    {
-                        Ok(()) => {
-                            info!(
-                                target: "update",
-                                "竖屏壁纸下载成功: {}",
-                                portrait_path_clone.display()
-                            );
-                            let _ = app_clone.emit("image-downloaded", end_date);
-                        }
-                        Err(e) => {
-                            error!(
-                                target: "update",
-                                "竖屏壁纸下载失败: {}",
-                                e
-                            );
-                        }
-                    }
-                });
-            }
-        }
-
         apply_latest_wallpaper_if_needed(app, &state, &dir).await;
+
+        if let Some(latest_wallpaper) = latest_wallpaper_for_portrait
+            && !storage::get_wallpaper_path(&dir, &latest_wallpaper, true).is_file()
+        {
+            let app = app.clone();
+            let directory = dir.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = download_manager::ensure_wallpaper_image(
+                    &app,
+                    &directory,
+                    &latest_wallpaper,
+                    true,
+                )
+                .await
+                {
+                    warn!(target: "update", "竖屏壁纸下载失败: {e}");
+                }
+            });
+        }
 
         info!(target: "update", "完成一次更新循环");
         {

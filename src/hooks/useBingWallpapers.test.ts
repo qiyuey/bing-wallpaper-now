@@ -32,6 +32,7 @@ describe("useBingWallpapers", () => {
         l: "https://example.com/link",
         d: "20240102",
         u: "/th?id=OHR.Test",
+        file_name: "bing-first.jpg",
       },
     ];
 
@@ -51,9 +52,16 @@ describe("useBingWallpapers", () => {
         copyright_link: "https://example.com/link",
         end_date: "20240102",
         urlbase: "/th?id=OHR.Test",
+        file_name: "bing-first.jpg",
       },
     ]);
     expect(result.current.error).toBeNull();
+
+    vi.mocked(invoke).mockResolvedValue([
+      { ...mockWallpapersRaw[0], file_name: "bing-second.jpg" },
+    ]);
+    await act(() => result.current.fetchLocalWallpapers());
+    expect(result.current.localWallpapers[0].file_name).toBe("bing-second.jpg");
   });
 
   it("should handle fetch errors", async () => {

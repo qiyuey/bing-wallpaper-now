@@ -1,6 +1,7 @@
 use crate::index_manager::IndexManager;
 use crate::models::{LocalWallpaper, WallpaperIndex};
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
@@ -98,10 +99,38 @@ pub async fn ensure_wallpaper_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 获取壁纸的保存路径
-/// 使用 end_date 作为文件名，因为 Bing 的壁纸 startdate 是昨天，enddate 才是今天
-pub fn get_wallpaper_path(directory: &Path, end_date: &str) -> PathBuf {
-    directory.join(format!("{}.jpg", end_date))
+/// Use Bing's image identity independently of the displayed date or current market.
+/// Entries without a source URL can still use their legacy files.
+pub fn wallpaper_filename(wallpaper: &LocalWallpaper, portrait: bool) -> String {
+    let stem = if wallpaper.urlbase.is_empty() {
+        wallpaper.end_date.clone()
+    } else {
+        format!(
+            "bing-{}",
+            hex::encode(Sha256::digest(wallpaper.urlbase.as_bytes()))
+        )
+    };
+    let suffix = if portrait { "r.jpg" } else { ".jpg" };
+    format!("{stem}{suffix}")
+}
+
+/// Return the path for the requested image and orientation.
+pub fn get_wallpaper_path(directory: &Path, wallpaper: &LocalWallpaper, portrait: bool) -> PathBuf {
+    directory.join(wallpaper_filename(wallpaper, portrait))
+}
+
+/// Recognize both identity-based and legacy JPGs in a backup.
+pub(crate) fn is_wallpaper_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix("r.jpg")
+        .or_else(|| name.strip_suffix(".jpg"))
+    else {
+        return false;
+    };
+    if let Some(key) = stem.strip_prefix("bing-") {
+        return key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 获取所有已下载的壁纸（使用索引）
@@ -250,6 +279,46 @@ mod tests {
     use crate::models::LocalWallpaper;
 
     #[test]
+    fn image_cache_keeps_wallpapers_with_the_same_date_apart() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let legacy_path = dir.join("20251231.jpg");
+        std::fs::write(&legacy_path, b"unidentified legacy image").unwrap();
+        let mut wallpaper = LocalWallpaper {
+            end_date: "20251231".into(),
+            urlbase: "/th?id=OHR.Old_EN-US1".into(),
+            title: "Old".into(),
+            copyright: String::new(),
+            copyright_link: String::new(),
+        };
+        let old_path = get_wallpaper_path(dir, &wallpaper, false);
+        assert_ne!(old_path, legacy_path);
+        std::fs::write(&old_path, b"first image").unwrap();
+        wallpaper.urlbase = "/th?id=OHR.New_EN-US2".into();
+        let new_path = get_wallpaper_path(dir, &wallpaper, false);
+        assert_ne!(old_path, new_path);
+        assert!(!new_path.exists());
+        std::fs::write(&new_path, b"new image").unwrap();
+        assert_eq!(std::fs::read(&old_path).unwrap(), b"first image");
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            b"unidentified legacy image"
+        );
+        wallpaper.end_date = "20260101".into();
+        assert_eq!(new_path, get_wallpaper_path(dir, &wallpaper, false));
+        wallpaper.urlbase = "/th?id=OHR.New_JA-JP3".into();
+        assert_ne!(new_path, get_wallpaper_path(dir, &wallpaper, false));
+        let portrait = wallpaper_filename(&wallpaper, true);
+        let landscape = wallpaper_filename(&wallpaper, false);
+        assert_eq!(
+            portrait.strip_suffix("r.jpg"),
+            landscape.strip_suffix(".jpg")
+        );
+        assert!(is_wallpaper_filename(&portrait));
+        assert!(is_wallpaper_filename(&landscape));
+    }
+
+    #[test]
     fn test_validate_wallpaper_mkt_zh_cn() {
         let wallpaper_zh = LocalWallpaper {
             title: "测试".to_string(),
@@ -346,7 +415,16 @@ mod tests {
     #[test]
     fn test_get_wallpaper_path() {
         let dir = PathBuf::from("/tmp/wallpapers");
-        let path = get_wallpaper_path(&dir, "20240315");
+        let wallpaper = LocalWallpaper {
+            end_date: "20240315".into(),
+            urlbase: String::new(),
+            title: String::new(),
+            copyright: String::new(),
+            copyright_link: String::new(),
+        };
+        let path = get_wallpaper_path(&dir, &wallpaper, false);
         assert_eq!(path, PathBuf::from("/tmp/wallpapers/20240315.jpg"));
+        assert!(is_wallpaper_filename("20240315r.jpg"));
+        assert!(!is_wallpaper_filename("bing-invalid.jpg"));
     }
 }

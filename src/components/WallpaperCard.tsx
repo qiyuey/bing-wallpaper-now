@@ -28,10 +28,7 @@ export const WallpaperCard = memo(
     const { t } = useI18n();
 
     // 动态生成 file_path
-    const filePath = useMemo(
-      () => getWallpaperFilePath(wallpaperDirectory, wallpaper.end_date),
-      [wallpaperDirectory, wallpaper.end_date],
-    );
+    const filePath = getWallpaperFilePath(wallpaperDirectory, wallpaper);
 
     // 检查图片是否已加载过
     const isImageCached = loadedImagesCache.has(filePath);
@@ -54,8 +51,7 @@ export const WallpaperCard = memo(
     // 监听后端下载完成事件，自动重新加载对应的图片
     useEffect(() => {
       const unlisten = listen<string>("image-downloaded", (event) => {
-        // 下载完成的事件 payload 是 end_date
-        if (event.payload === wallpaper.end_date) {
+        if (event.payload === filePath.split("/").pop()) {
           // 清除缓存，强制浏览器重新加载图片
           loadedImagesCache.delete(filePath);
           setWaitingForDownload(false); // 标记已收到下载通知
@@ -68,7 +64,7 @@ export const WallpaperCard = memo(
       return () => {
         unlisten.then((fn) => fn());
       };
-    }, [filePath, wallpaper.end_date]);
+    }, [filePath]);
 
     // 使用 useCallback 避免函数重新创建
     const handleImageClick = useCallback(async () => {
@@ -233,6 +229,7 @@ export const WallpaperCard = memo(
     // 比较 wallpaper 的关键字段，确保 title 和 copyright 变化时能重新渲染
     return (
       prevProps.wallpaper.end_date === nextProps.wallpaper.end_date &&
+      prevProps.wallpaper.file_name === nextProps.wallpaper.file_name &&
       prevProps.wallpaper.title === nextProps.wallpaper.title &&
       prevProps.wallpaper.copyright === nextProps.wallpaper.copyright &&
       prevProps.wallpaperDirectory === nextProps.wallpaperDirectory &&

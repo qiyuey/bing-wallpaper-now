@@ -21,7 +21,7 @@ pub struct WallpaperIndex {
     pub last_updated: DateTime<Utc>,
     /// 按市场代码（mkt）分组的壁纸列表
     /// 外层 key = mkt（如 "zh-CN", "en-US", "ja-JP"），内层 key = end_date
-    /// 使用 end_date 作为 key，因为文件名也使用 end_date（Bing 的 startdate 是昨天，enddate 才是今天）
+    /// 使用 end_date 作为日期索引，图片文件按 Bing 图片标识存储。
     /// 使用 IndexMap 以保持插入顺序，确保 JSON 序列化时按日期排序
     #[serde(alias = "wallpapers_by_language")]
     pub mkt: IndexMap<String, IndexMap<String, LocalWallpaper>>,

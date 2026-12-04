@@ -55,6 +55,7 @@ export function useBingWallpapers() {
           const w = wallpapers[i];
           return (
             p.end_date !== w.end_date ||
+            p.file_name !== w.file_name ||
             p.title !== w.title ||
             p.copyright !== w.copyright
           );

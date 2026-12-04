@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, screen, fireEvent, waitFor } from "@testing-library/react";
 import { renderWithI18n } from "../test/test-utils";
 import { WallpaperCard } from "./WallpaperCard";
 import type { LocalWallpaper } from "../types";
@@ -252,65 +252,41 @@ describe("WallpaperCard", () => {
     });
   });
 
-  it("should handle image download event", async () => {
-    let eventCallback: ((event: { payload: string }) => void) | null = null;
-
+  it("ignores an earlier image download after the same date gets a new image", async () => {
+    const oldFilename = "bing-old.jpg";
+    const newFilename = "bing-new.jpg";
+    const callbacks: Array<(event: { payload: string }) => void> = [];
     vi.mocked(eventModule.listen).mockImplementation((event, callback) => {
-      if (event === "image-downloaded" && typeof callback === "function") {
-        eventCallback = callback as (event: { payload: string }) => void;
+      if (event === "image-downloaded") {
+        callbacks.push(callback as (event: { payload: string }) => void);
       }
       return Promise.resolve(mockUnlisten);
     });
 
-    renderWithI18n(
+    const card = (file_name: string) => (
       <WallpaperCard
-        wallpaper={mockWallpaper}
+        wallpaper={{ ...mockWallpaper, file_name }}
         onSetWallpaper={mockOnSetWallpaper}
         wallpaperDirectory={mockWallpaperDirectory}
-      />,
+      />
     );
-
-    // Simulate image download event
-    if (eventCallback !== null) {
-      const callback: (event: { payload: string }) => void = eventCallback;
-      callback({ payload: mockWallpaper.end_date });
-    }
-
-    await waitFor(() => {
-      // Should trigger retry
-      const image = screen.getByAltText("测试壁纸");
-      expect(image).toBeInTheDocument();
-    });
-  });
-
-  it("should not react to download event for different wallpaper", async () => {
-    let eventCallback: ((event: { payload: string }) => void) | null = null;
-
-    vi.mocked(eventModule.listen).mockImplementation((event, callback) => {
-      if (event === "image-downloaded" && typeof callback === "function") {
-        eventCallback = callback as (event: { payload: string }) => void;
-      }
-      return Promise.resolve(mockUnlisten);
-    });
-
-    const { container } = renderWithI18n(
-      <WallpaperCard
-        wallpaper={mockWallpaper}
-        onSetWallpaper={mockOnSetWallpaper}
-        wallpaperDirectory={mockWallpaperDirectory}
-      />,
+    const { rerender } = renderWithI18n(card(oldFilename));
+    expect(screen.getByAltText("测试壁纸")).toHaveAttribute(
+      "src",
+      expect.stringContaining(oldFilename),
     );
-
-    // Simulate download event for different date
-    if (eventCallback !== null) {
-      const callback: (event: { payload: string }) => void = eventCallback;
-      callback({ payload: "20240102" });
-    }
-
-    // Should not change state
-    await waitFor(() => {
-      expect(container).toBeInTheDocument();
-    });
+    rerender(card(newFilename));
+    const notify = callbacks[callbacks.length - 1];
+    act(() => notify({ payload: oldFilename }));
+    expect(screen.getByAltText("测试壁纸")).toHaveAttribute(
+      "src",
+      expect.stringMatching(/bing-new\.jpg$/),
+    );
+    act(() => notify({ payload: newFilename }));
+    expect(screen.getByAltText("测试壁纸")).toHaveAttribute(
+      "src",
+      expect.stringMatching(/bing-new\.jpg\?retry=1$/),
+    );
   });
 
   it("should disable button when loading", () => {

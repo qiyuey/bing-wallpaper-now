@@ -1,10 +1,9 @@
 use anyhow::{Context, Result};
-use log::{error, info};
 use reqwest::Client;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
@@ -18,116 +17,65 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("Failed to create HTTP client")
 });
 
-/// 按需下载单个壁纸
-///
-/// 从文件路径中提取 end_date，查找对应的元数据并下载图片。
-/// 如果文件已存在则直接返回成功。
-///
-/// # Arguments
-/// * `file_path` - 壁纸文件路径（例如：/path/to/20251031.jpg）
-/// * `wallpaper_dir` - 壁纸存储目录
-/// * `app` - Tauri app handle
-///
-/// # Returns
-/// `Ok(())` 如果下载成功或文件已存在，`Err` 如果下载失败
+/// Resolve an on-demand request by its exact filename, including orientation.
 pub(crate) async fn download_wallpaper_if_needed(
     file_path: &Path,
     wallpaper_dir: &Path,
     app: &AppHandle,
 ) -> std::result::Result<(), String> {
-    use crate::{AppState, bing_api, storage};
-
-    if file_path.exists() {
-        return Ok(());
-    }
-
-    // 验证文件路径是否在壁纸目录下（安全性检查）
-    if let Some(parent) = file_path.parent() {
-        if let (Ok(parent_can), Ok(dir_can)) = (parent.canonicalize(), wallpaper_dir.canonicalize())
-        {
-            if !parent_can.starts_with(&dir_can) {
-                return Err(format!(
-                    "文件路径不在壁纸目录下: {} (期望在: {})",
-                    file_path.display(),
-                    wallpaper_dir.display()
-                ));
-            }
-        } else if parent != wallpaper_dir {
-            return Err(format!(
-                "文件路径的父目录不匹配: {} (期望: {})",
-                parent.display(),
-                wallpaper_dir.display()
-            ));
-        }
-    } else {
-        return Err(format!("无法确定文件路径的父目录: {}", file_path.display()));
+    let parent = file_path.parent().and_then(|path| path.canonicalize().ok());
+    if parent.as_deref() != Some(wallpaper_dir) {
+        return Err(format!("文件路径不在壁纸目录下: {}", file_path.display()));
     }
 
     let filename = file_path
         .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无法从路径中提取文件名".to_string())?;
-
-    let is_portrait = filename.ends_with("r.jpg");
-    let end_date = if is_portrait {
-        filename
-            .strip_suffix("r.jpg")
-            .ok_or_else(|| format!("文件名格式不正确，应为 YYYYMMDDr.jpg: {}", filename))?
-    } else {
-        filename
-            .strip_suffix(".jpg")
-            .ok_or_else(|| format!("文件名格式不正确，应为 YYYYMMDD.jpg: {}", filename))?
-    };
-
-    let app_state = app.state::<AppState>();
-    let mkt = crate::get_effective_mkt(&app_state).await;
-
-    let wallpapers = storage::get_local_wallpapers(wallpaper_dir, &mkt)
+        .and_then(|name| name.to_str())
+        .filter(|name| crate::storage::is_wallpaper_filename(name))
+        .ok_or_else(|| "无法从路径中提取壁纸文件名".to_string())?;
+    let portrait = filename.ends_with("r.jpg");
+    let index = crate::storage::get_index_snapshot(wallpaper_dir)
         .await
-        .map_err(|e| format!("获取壁纸列表失败: {}", e))?;
+        .map_err(|e| format!("获取壁纸列表失败: {e}"))?;
+    let wallpaper = index
+        .mkt
+        .values()
+        .flat_map(|market| market.values())
+        .find(|wallpaper| crate::storage::wallpaper_filename(wallpaper, portrait) == filename)
+        .ok_or_else(|| format!("未找到壁纸元数据: {filename}"))?;
 
-    let wallpaper = wallpapers
-        .iter()
-        .find(|w| w.end_date == end_date)
-        .ok_or_else(|| format!("未找到 end_date 为 {} 的壁纸元数据", end_date))?;
+    ensure_wallpaper_image(app, wallpaper_dir, wallpaper, portrait)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("下载失败: {e}"))
+}
 
-    if wallpaper.urlbase.is_empty() {
-        info!(
-            target: "commands",
-            "壁纸元数据缺少 urlbase，尝试从 API 获取: {}",
-            end_date
-        );
-        return Err(
-            "壁纸元数据缺少 urlbase 信息，无法下载。请等待下次更新或手动刷新。".to_string(),
-        );
+/// Fetch the exact source image for a metadata entry when its cache file is absent.
+pub(crate) async fn ensure_wallpaper_image(
+    app: &AppHandle,
+    directory: &Path,
+    wallpaper: &crate::models::LocalWallpaper,
+    portrait: bool,
+) -> Result<std::path::PathBuf> {
+    let path = crate::storage::get_wallpaper_path(directory, wallpaper, portrait);
+    if path.is_file() {
+        return Ok(path);
     }
-
-    let resolution = if is_portrait { "1080x1920" } else { "UHD" };
-    let image_url = bing_api::get_wallpaper_url(&wallpaper.urlbase, resolution);
-
-    info!(
-        target: "commands",
-        "开始按需下载壁纸: {} -> {}",
-        end_date,
-        file_path.display()
+    anyhow::ensure!(
+        !wallpaper.urlbase.is_empty(),
+        "壁纸元数据缺少 urlbase 信息，无法下载"
     );
 
-    match download_image(&image_url, file_path).await {
-        Ok(()) => {
-            info!(target: "commands", "成功按需下载壁纸: {}", file_path.display());
-            let _ = app.emit("image-downloaded", end_date);
-            Ok(())
-        }
-        Err(e) => {
-            error!(
-                target: "commands",
-                "按需下载壁纸失败 {}: {}",
-                end_date,
-                e
-            );
-            Err(format!("下载失败: {}", e))
-        }
+    let resolution = if portrait { "1080x1920" } else { "UHD" };
+    let url = crate::bing_api::get_wallpaper_url(&wallpaper.urlbase, resolution);
+    download_image(&url, &path).await?;
+    if !portrait {
+        let _ = app.emit(
+            "image-downloaded",
+            crate::storage::wallpaper_filename(wallpaper, false),
+        );
     }
+    Ok(path)
 }
 
 /// 下载图片到指定路径（使用全局客户端）
@@ -199,17 +147,19 @@ async fn download_image_with_retry(url: &str, save_path: &Path, max_retries: usi
 /// * `save_path` - 保存路径
 async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
     // 检查文件是否已存在
-    if save_path.exists() {
+    if save_path.is_file() {
         log::debug!("文件已存在，跳过下载: {}", save_path.display());
         return Ok(());
     }
 
     // 创建父目录(如果不存在)
-    if let Some(parent) = save_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .context("Failed to create parent directory")?;
-    }
+    let parent = save_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .await
+        .context("Failed to create parent directory")?;
 
     // 使用全局客户端发起请求，提供更详细的错误信息
     let mut response = HTTP_CLIENT.get(url).send().await.map_err(|e| {
@@ -235,10 +185,10 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
     let content_length = response.content_length();
 
     // 流式下载：边下载边写入磁盘，减少内存占用
-    let temp_path = save_path.with_extension("tmp");
-    let mut file = fs::File::create(&temp_path)
-        .await
-        .context("Failed to create temporary file")?;
+    let (file, temp_path) = tempfile::NamedTempFile::new_in(parent)
+        .context("Failed to create temporary file")?
+        .into_parts();
+    let mut file = fs::File::from_std(file);
 
     while let Some(chunk) = response.chunk().await.context("Failed to read chunk")? {
         file.write_all(&chunk)
@@ -253,8 +203,6 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
     if let Some(expected_len) = content_length {
         let metadata = file.metadata().await?;
         if metadata.len() != expected_len {
-            // 删除不完整的文件
-            let _ = fs::remove_file(&temp_path).await;
             anyhow::bail!(
                 "文件大小不匹配: 期望={}, 实际={}",
                 expected_len,
@@ -265,7 +213,8 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
 
     // 校验 2: 图片格式有效性 (尝试解析图片头)
     // 使用 spawn_blocking 因为 image crate 操作是阻塞的
-    let temp_path_clone = temp_path.clone();
+    drop(file);
+    let temp_path_clone = temp_path.to_path_buf();
     let validation_result = tokio::task::spawn_blocking(move || {
         // 使用 image crate 尝试读取图片头信息
         match image::ImageReader::open(&temp_path_clone) {
@@ -293,18 +242,19 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
             temp_path.display(),
             e
         );
-        let _ = fs::remove_file(&temp_path).await;
         return Err(e);
     }
 
     log::debug!("文件校验通过: {}", temp_path.display());
 
     // 原子重命名为最终文件名
-    fs::rename(&temp_path, save_path)
-        .await
-        .context("Failed to rename temporary file")?;
-
-    Ok(())
+    match temp_path.persist_noclobber(save_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && save_path.is_file() => {
+            Ok(())
+        }
+        Err(e) => Err(e).context("Failed to publish downloaded image"),
+    }
 }
 
 #[cfg(test)]
@@ -321,7 +271,7 @@ mod tests {
             .build()
             .context("Failed to create test HTTP client")?;
 
-        if save_path.exists() {
+        if save_path.is_file() {
             return Ok(());
         }
 
