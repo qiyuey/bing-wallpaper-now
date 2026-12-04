@@ -83,6 +83,7 @@ describe("useSettings", () => {
     const updatedSettings: AppSettings = {
       ...mockSettings,
       auto_update: false,
+      apply_to_all_displays: false,
     };
 
     // update_settings 成功后，get_settings 应返回更新后的设置
@@ -105,6 +106,7 @@ describe("useSettings", () => {
     expect(invoke).toHaveBeenCalledWith("update_settings", {
       newSettings: {
         auto_update: updatedSettings.auto_update,
+        apply_to_all_displays: false,
         new_wallpaper_notification: updatedSettings.new_wallpaper_notification,
         save_directory: updatedSettings.save_directory,
         launch_at_startup: updatedSettings.launch_at_startup,

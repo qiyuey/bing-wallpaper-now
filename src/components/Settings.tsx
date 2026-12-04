@@ -420,6 +420,20 @@ export function Settings({
                 onChange={(e) => handleChange("auto_update", e.target.checked)}
               />
             </div>
+            {navigator.userAgent.includes("Macintosh") && (
+              <div className={styles.settingRow}>
+                <span className={styles.label}>{t("applyToAllDisplays")}</span>
+                <input
+                  className={styles.switch}
+                  type="checkbox"
+                  aria-label={t("applyToAllDisplays")}
+                  checked={settings?.apply_to_all_displays ?? true}
+                  onChange={(e) =>
+                    handleChange("apply_to_all_displays", e.target.checked)
+                  }
+                />
+              </div>
+            )}
             <div className={styles.settingBlock}>
               <div className={styles.settingRow}>
                 <div className={styles.settingLabelActions}>

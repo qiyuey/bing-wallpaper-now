@@ -56,7 +56,8 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 
 ### Deep macOS Integration
 
-- **Multi-monitor** — Sets wallpaper on all displays via native NSWorkspace API
+- **Multi-monitor** — Applies wallpaper when displays are connected or reconfigured.
+  You can limit it to the primary display in Settings.
 - **Fullscreen & Split View** — Correctly handles wallpapers in fullscreen apps
 - **Space auto-restore** — Automatically restores and verifies wallpaper when switching Spaces or exiting fullscreen
 - **Tray-only** — No Dock icon, no taskbar clutter
@@ -72,7 +73,8 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 ## ❓ FAQ
 
 **Q: How do I set a wallpaper?**
-**A:** Click any wallpaper card to instantly set it as your desktop. On macOS, it applies to all monitors automatically.
+**A:** Click any wallpaper card to set it as your desktop. On macOS, it applies to all displays by default.
+Turn off **Set Wallpaper on All Displays** in Settings to use only the primary display.
 
 **Q: Does the app keep running after closing the window?**
 **A:** Yes, closing the window minimizes it to the system tray. Click the tray icon to reopen, right-click to quit.

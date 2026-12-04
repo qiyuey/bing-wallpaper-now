@@ -112,6 +112,9 @@ pub(crate) async fn update_settings(
 
     let old_language = settings.language.clone();
     let old_mkt = settings.mkt.clone();
+    #[cfg(target_os = "macos")]
+    let expand_to_all_displays =
+        new_settings.apply_to_all_displays && !settings.apply_to_all_displays;
 
     let autostart_manager = app.autolaunch();
     let current_autostart_enabled = autostart_manager.is_enabled().unwrap_or_else(|e| {
@@ -157,6 +160,11 @@ pub(crate) async fn update_settings(
         .settings_tx
         .send(new_settings.clone())
         .map_err(|e| format!("广播设置失败: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if expand_to_all_displays {
+        crate::wallpaper_manager::schedule_wallpaper_restore();
+    }
 
     if new_settings.mkt != old_mkt {
         info!(target: "settings", "mkt 从 {} 切换到 {}，清空 last_actual_mkt", old_mkt, new_settings.mkt);

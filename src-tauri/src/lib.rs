@@ -160,7 +160,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             notification::initialize_notification_center();
 
-            wallpaper_manager::initialize_observer();
+            #[cfg(target_os = "macos")]
+            wallpaper_manager::initialize_observer(app.handle());
 
             // macOS: Info.plist 的 LSUIElement=true 不足以在所有场景下阻止
             // Dock 运行状态点出现，运行时补充设置 Accessory 模式作为双重保障。

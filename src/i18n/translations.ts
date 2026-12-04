@@ -45,6 +45,7 @@ export const translations = {
     settingsGroupStorage: "存储与数据",
     launchAtStartup: "开机自启动",
     autoUpdate: "自动应用新壁纸",
+    applyToAllDisplays: "在所有显示器上设置壁纸",
     autoUpdateHint:
       "开启时：自动获取新壁纸，并在检测到更新的壁纸时自动应用该壁纸\n关闭时：只有手动点击设置壁纸才会设置，但是仍然会自动获取新壁纸",
     newWallpaperNotification: "发现新壁纸时通知",
@@ -194,6 +195,7 @@ export const translations = {
     settingsGroupStorage: "Storage & Data",
     launchAtStartup: "Launch at Startup",
     autoUpdate: "Auto Apply New Wallpaper",
+    applyToAllDisplays: "Set Wallpaper on All Displays",
     autoUpdateHint:
       "When enabled: Automatically fetch new wallpapers and apply them when detected\nWhen disabled: Only set wallpaper when manually clicked, but still automatically fetch new wallpapers",
     newWallpaperNotification: "Notify When New Wallpaper Arrives",

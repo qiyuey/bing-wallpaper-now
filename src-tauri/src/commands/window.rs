@@ -159,7 +159,10 @@ pub(crate) async fn report_frontend_error(
 
 /// 获取所有屏幕的方向信息
 #[tauri::command]
-pub(crate) async fn get_screen_orientations()
--> Result<Vec<wallpaper_manager::ScreenOrientation>, String> {
-    Ok(wallpaper_manager::get_screen_orientations())
+pub(crate) async fn get_screen_orientations(
+    app: tauri::AppHandle,
+) -> Result<Vec<wallpaper_manager::ScreenOrientation>, String> {
+    wallpaper_manager::get_screen_orientations(&app, false)
+        .await
+        .map_err(|error| error.to_string())
 }
