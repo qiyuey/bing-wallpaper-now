@@ -295,6 +295,7 @@ Rust functions exposed to frontend via `#[tauri::command]` macro:
 - `open_wallpaper_directory()` - Open the configured wallpaper directory
 - `force_update()` - Trigger one update cycle immediately
 - `get_settings()` / `update_settings(new_settings)` - Read/update app settings
+- `repair_wallpapers()` - Check the current gallery, recover indexed images and reconcile duplicates
 - `get_wallpaper_directory()` - Get current wallpaper save directory
 - `get_default_wallpaper_directory()` - Get default save directory
 - `get_last_update_time()` / `get_update_in_progress()` - Query update status

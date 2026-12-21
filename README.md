@@ -68,7 +68,7 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 - 🔄 In-app auto-update with progress and signature verification
 - 🎨 Light / dark / system-follow themes
 - ⚙️ Custom save directory, wallpaper market, startup options
-- 📂 Local cache by market and image source, with import and export
+- 📂 Local cache by market and image source, with import, export and repair
 
 ## ❓ FAQ
 
@@ -88,7 +88,14 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 **A:** The app upgrades v4 and v5 indexes to v6. Identical images for the same day and orientation share one file.
 Each market keeps its own metadata. The app commits the updated index, verifies matching images and
 checks the desktop uses the new path before removing redundant filenames. If a match is uncertain,
-the old image stays in place while missing market images download. Interrupted migrations resume automatically.
+the old image stays in place while missing market images download. The app checks each completed download
+and removes its matching old name before moving on. Interrupted migrations resume automatically.
+
+**Q: How do I fix missing or duplicate wallpapers?**
+**A:** Open **Settings → Storage & Data → Repair**. The app checks all indexed markets in the current
+folder and uses Bing to recover missing images and verified partial downloads. It keeps unidentified
+originals and leaves unreadable or unsupported indexes untouched. You can close Settings during a repair
+and reopen it to check progress.
 
 **Q: Can I use it offline?**
 **A:** Yes, previously downloaded wallpapers can be set anytime without internet.
