@@ -1,8 +1,8 @@
 use crate::models::{LocalWallpaper, WallpaperIndex};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 /// 索引文件名
@@ -28,8 +28,8 @@ const MAX_INDEX_COUNT: usize = 2000;
 /// 提供高效的壁纸元数据管理，使用单一 JSON 文件存储所有元数据，
 /// 并在内存中缓存以减少磁盘 I/O。
 pub struct IndexManager {
-    directory: PathBuf,
-    cache: Arc<Mutex<Option<WallpaperIndex>>>,
+    pub(crate) directory: PathBuf,
+    pub(crate) cache: Mutex<Option<WallpaperIndex>>,
 }
 
 impl IndexManager {
@@ -40,7 +40,7 @@ impl IndexManager {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
-            cache: Arc::new(Mutex::new(None)),
+            cache: Mutex::new(None),
         }
     }
 
@@ -49,202 +49,104 @@ impl IndexManager {
         self.directory.join(INDEX_FILE)
     }
 
-    /// 从任意路径加载 index.json（只读，不走缓存，不回写迁移）
-    ///
-    /// 用于导入场景：读取外部壁纸目录的 index.json 并解析为 WallpaperIndex。
-    /// 支持 v4 和 v5 格式（通过 serde alias 自动兼容）。
-    /// 不支持的版本返回错误（与 `load_from_disk` 的静默降级不同，导入需要明确失败）。
-    pub async fn load_external_index(path: &Path) -> Result<WallpaperIndex> {
-        let index_path = path.join(INDEX_FILE);
-
-        let contents = match fs::read_to_string(&index_path).await {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                anyhow::bail!("Index file not found: {}", index_path.display());
-            }
+    /// 只在文件不存在时返回 None，读取错误、格式损坏和未知版本必须阻止后续覆盖。
+    async fn read_index(path: &Path) -> Result<Option<WallpaperIndex>> {
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_file(),
+                "Not a regular index file: {}",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
-                return Err(anyhow::Error::new(e).context(format!(
-                    "Failed to read index file: {}",
-                    index_path.display()
-                )));
-            }
-        };
-
-        let json_value: serde_json::Value = serde_json::from_str(&contents)
-            .with_context(|| format!("Failed to parse JSON: {}", index_path.display()))?;
-
-        let file_version = json_value
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-
-        if file_version != WallpaperIndex::VERSION
-            && file_version != WallpaperIndex::MIGRATE_FROM_VERSION
-        {
-            anyhow::bail!(
-                "Unsupported index version: v{} (supported: v{}, v{})",
-                file_version,
-                WallpaperIndex::MIGRATE_FROM_VERSION,
-                WallpaperIndex::VERSION
-            );
-        }
-
-        let mut index: WallpaperIndex = serde_json::from_value(json_value).with_context(|| {
-            format!("Failed to deserialize index file: {}", index_path.display())
-        })?;
-
-        index.version = WallpaperIndex::VERSION;
-        index.sort_all();
-
-        log::info!(
-            "成功加载外部索引文件，包含 {} 个 mkt，共 {} 张壁纸，路径: {}",
-            index.mkt.len(),
-            index.mkt.values().map(|m| m.len()).sum::<usize>(),
-            index_path.display()
-        );
-
-        Ok(index)
-    }
-
-    /// 加载索引（优先使用缓存）
-    ///
-    /// 如果缓存中有数据，直接返回缓存；否则从磁盘加载。
-    /// 如果磁盘上没有索引文件，返回空索引。
-    pub async fn load_index(&self) -> Result<WallpaperIndex> {
-        let index_path = self.index_path();
-
-        // 检查缓存
-        {
-            let cache = self.cache.lock().await;
-            if let Some(index) = cache.as_ref() {
-                log::debug!(
-                    "使用缓存的索引，包含 {} 个 mkt，路径: {}",
-                    index.mkt.len(),
-                    index_path.display()
-                );
-                return Ok(index.clone());
+                return Err(e)
+                    .with_context(|| format!("Failed to read index file: {}", path.display()));
             }
         }
-
-        // 从磁盘加载
-        log::debug!("从磁盘加载索引，路径: {}", index_path.display());
-        let index = match self.load_from_disk().await {
-            Ok(index) => {
-                let mkt_count = index.mkt.len();
-                let total_wallpapers: usize = index.mkt.values().map(|m| m.len()).sum();
-                log::info!(
-                    "成功加载索引文件，包含 {} 个 mkt，共 {} 张壁纸，路径: {}",
-                    mkt_count,
-                    total_wallpapers,
-                    index_path.display()
-                );
-                index
-            }
-            Err(e) => {
-                log::warn!(
-                    "索引文件加载失败 ({}), 将使用空索引，路径: {}",
-                    e,
-                    index_path.display()
-                );
-                WallpaperIndex::default()
-            }
-        };
-
-        // 更新缓存
-        {
-            let mut cache = self.cache.lock().await;
-            *cache = Some(index.clone());
-        }
-
-        Ok(index)
-    }
-
-    /// 从磁盘加载索引
-    async fn load_from_disk(&self) -> Result<WallpaperIndex> {
-        let path = self.index_path();
-        if !path.exists() {
-            log::debug!("索引文件不存在，返回空索引，路径: {}", path.display());
-            return Ok(WallpaperIndex::default());
-        }
-
-        log::debug!("读取索引文件，路径: {}", path.display());
-        let contents = fs::read_to_string(&path)
+        let contents = fs::read(path)
             .await
             .with_context(|| format!("Failed to read index file: {}", path.display()))?;
-
-        log::debug!("解析索引文件内容，大小: {} bytes", contents.len());
-
-        // 先解析为 JSON Value，检查版本号
-        let json_value: serde_json::Value = serde_json::from_str(&contents)
+        let value: serde_json::Value = serde_json::from_slice(&contents)
             .with_context(|| format!("Failed to parse JSON: {}", path.display()))?;
-
-        // 检查版本号
-        let file_version = json_value
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-
-        if file_version == WallpaperIndex::VERSION {
-            // 当前版本，直接反序列化
-            let mut index: WallpaperIndex = serde_json::from_value(json_value)
-                .with_context(|| format!("Failed to deserialize index file: {}", path.display()))?;
-            index.sort_all();
-            log::debug!("索引文件加载成功，版本: v{}", index.version);
-            return Ok(index);
-        }
-
-        if file_version == WallpaperIndex::MIGRATE_FROM_VERSION {
-            // v4 → v5 迁移：wallpapers_by_language → mkt
-            log::info!(
-                "检测到 v{} 索引，开始迁移到 v{}，路径: {}",
-                file_version,
-                WallpaperIndex::VERSION,
-                path.display()
-            );
-
-            // 1. 备份旧文件
-            let backup_path = path.with_extension(format!("json.v{file_version}.bak"));
-            fs::copy(&path, &backup_path).await.with_context(|| {
-                format!(
-                    "Failed to backup index file: {} → {}",
-                    path.display(),
-                    backup_path.display()
-                )
-            })?;
-            log::info!("已备份旧索引文件: {}", backup_path.display());
-
-            // 2. 反序列化（serde alias 自动兼容 wallpapers_by_language → mkt）
-            let mut index: WallpaperIndex =
-                serde_json::from_value(json_value).with_context(|| {
-                    format!(
-                        "Failed to deserialize v{file_version} index: {}",
-                        path.display()
-                    )
-                })?;
-
-            // 3. 升级版本号
-            index.version = WallpaperIndex::VERSION;
-            index.sort_all();
-
-            // 4. 回写新格式
-            self.save_index(&index).await?;
-            log::info!(
-                "索引迁移完成 v{} → v{}，路径: {}",
-                file_version,
-                WallpaperIndex::VERSION,
-                path.display()
-            );
-            return Ok(index);
-        }
-
-        // 不支持的旧版本，返回空索引
-        log::warn!(
-            "索引版本不支持 (当前: v{}, 文件: v{}), 返回空索引，路径: {}",
-            WallpaperIndex::VERSION,
-            file_version,
+        let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        anyhow::ensure!(
+            (u64::from(WallpaperIndex::MIN_SUPPORTED_VERSION)..=u64::from(WallpaperIndex::VERSION))
+                .contains(&version),
+            "Unsupported index version: v{} ({})",
+            version,
             path.display()
         );
-        Ok(WallpaperIndex::default())
+        let mut index: WallpaperIndex = serde_json::from_value(value)
+            .with_context(|| format!("Failed to deserialize index file: {}", path.display()))?;
+        for (market, items) in &index.mkt {
+            for (date, wallpaper) in items {
+                anyhow::ensure!(
+                    date == &wallpaper.end_date && crate::storage::valid_cache_key(date, market),
+                    "Invalid wallpaper index entry: {} ({})",
+                    date,
+                    market
+                );
+            }
+        }
+        index.sort_all();
+        Ok(Some(index))
+    }
+
+    /// 只读方式导入外部索引，外部目录中的文件不参与迁移或回写。
+    pub async fn load_external_index(path: &Path) -> Result<WallpaperIndex> {
+        let index_path = path.join(INDEX_FILE);
+        // 保留源版本，导入图片时据此判断是否需要识别日期文件名。
+        Self::read_index(&index_path)
+            .await?
+            .with_context(|| format!("Index file not found: {}", index_path.display()))
+    }
+
+    /// 清理前直接核对磁盘版本，不使用缓存，也不触发尚未完成的迁移。
+    pub(crate) async fn committed_index(&self) -> Result<Option<WallpaperIndex>> {
+        Ok(Self::read_index(&self.index_path())
+            .await?
+            .filter(|index| index.version == WallpaperIndex::VERSION))
+    }
+
+    /// 加载索引，串行化首次迁移与后续写入，不缓存读取错误。
+    pub async fn load_index(&self) -> Result<WallpaperIndex> {
+        let mut cache = self.cache.lock().await;
+        if let Some(index) = cache.as_ref() {
+            return Ok(index.clone());
+        }
+        let index = self.load_from_disk().await?;
+        *cache = Some(index.clone());
+        Ok(index)
+    }
+
+    /// 在写入任何新元数据之前，根据旧索引确定旧图片归属。
+    pub(crate) async fn load_from_disk(&self) -> Result<WallpaperIndex> {
+        let path = self.index_path();
+        let Some(mut index) = Self::read_index(&path).await? else {
+            return Ok(WallpaperIndex::default());
+        };
+        if index.version != WallpaperIndex::VERSION {
+            // 迁移期间旧索引始终保留在原位。所有文件处理成功后才原子提交版本号。
+            if index.uses_date_filenames() {
+                let result =
+                    crate::storage::copy_wallpaper_images(&index, &self.directory, &self.directory)
+                        .await?;
+                anyhow::ensure!(
+                    result.failed == 0,
+                    "Failed to migrate {} wallpaper files",
+                    result.failed
+                );
+                log::info!(
+                    "图片路径迁移完成，复用 {} 个文件，跳过 {} 个已有文件",
+                    result.copied,
+                    result.skipped
+                );
+            }
+            index.version = WallpaperIndex::VERSION;
+            index.v5_scoped_images = false;
+            self.save_index(&index).await?;
+        }
+        Ok(index)
     }
 
     /// 保存索引到磁盘
@@ -252,7 +154,7 @@ impl IndexManager {
     /// 使用原子写入（临时文件 + 重命名）确保数据完整性。
     /// 直接序列化 WallpaperIndex，支持多语言。
     /// 使用紧凑格式以节省存储空间。
-    pub async fn save_index(&self, index: &WallpaperIndex) -> Result<()> {
+    pub(crate) async fn save_index(&self, index: &WallpaperIndex) -> Result<()> {
         // 序列化为 JSON（紧凑格式，节省存储空间）
         let json = serde_json::to_string(index).context("Failed to serialize index")?;
 
@@ -261,23 +163,28 @@ impl IndexManager {
             .await
             .context("Failed to create directory")?;
 
-        // 原子写入
-        let temp_path = self.index_path().with_extension("tmp");
-        fs::write(&temp_path, json)
+        // 自定义目录可能已有 index.tmp。独占创建同目录临时文件，不跟随或覆盖现有链接。
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = self
+            .directory
+            .join(format!(".index.{}.{nonce}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&temp_path)
             .await
-            .context("Failed to write temporary index file")?;
-
-        fs::rename(&temp_path, self.index_path())
-            .await
-            .context("Failed to rename index file")?;
-
-        // 更新缓存
-        {
-            let mut cache = self.cache.lock().await;
-            *cache = Some(index.clone());
+            .context("Failed to create temporary index file")?;
+        let result = async {
+            file.write_all(json.as_bytes()).await?;
+            file.sync_all().await?;
+            drop(file);
+            fs::rename(&temp_path, self.index_path()).await
         }
-
-        Ok(())
+        .await;
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path).await;
+        }
+        result.context("Failed to commit wallpaper index")
     }
 
     /// 批量添加或更新壁纸（性能优化）
@@ -298,13 +205,23 @@ impl IndexManager {
             return Ok(0);
         }
 
-        let mut index = self.load_index().await?;
+        anyhow::ensure!(
+            wallpapers
+                .iter()
+                .all(|w| crate::storage::valid_cache_key(&w.end_date, language)),
+            "Invalid wallpaper date or market"
+        );
+        // 写前重读以保留外部变更。读、合并、落盘和更新内存必须处于同一临界区。
+        let mut cache = self.cache.lock().await;
+        *cache = None;
+        let mut index = self.load_from_disk().await?;
         let new_count = index.upsert_wallpapers_for_mkt(language, wallpapers);
 
         // 限制索引数量，防止 JSON 文件过大
         index.limit_index_size(MAX_INDEX_COUNT);
 
         self.save_index(&index).await?;
+        *cache = Some(index);
         Ok(new_count)
     }
 
@@ -327,19 +244,6 @@ impl IndexManager {
         );
 
         Ok(wallpapers)
-    }
-
-    /// 获取 index.json 中所有可用的 mkt key
-    ///
-    /// 用于 fallback 场景：当 effective_mkt 对应的壁纸列表为空时，
-    /// 可从可用 key 中选择最匹配的 mkt。
-    pub async fn get_available_mkt_keys(&self) -> Result<Vec<String>> {
-        let index = self.load_index().await?;
-        let mut keys: Vec<String> = index.mkt.keys().cloned().collect();
-        // 排序确保返回顺序稳定，避免上层 fallback 使用时出现随机行为。
-        keys.sort();
-        log::debug!("index.json 可用 mkt keys: {:?}", keys);
-        Ok(keys)
     }
 }
 
@@ -739,6 +643,19 @@ mod tests {
         let index = manager.load_index().await.unwrap();
         assert_eq!(index.mkt.len(), 1);
 
+        fs::write(&temp_path, b"unrelated file").await.unwrap();
+        manager.save_index(&index).await.unwrap();
+        assert_eq!(fs::read(&temp_path).await.unwrap(), b"unrelated file");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&index_path).await.unwrap();
+            std::os::unix::fs::symlink(temp_dir.join("link-target"), &index_path).unwrap();
+            let other = IndexManager::new(temp_dir.clone());
+            assert!(other.load_index().await.is_err());
+            assert!(index_path.is_symlink());
+        }
+
         // 清理
         let _ = fs::remove_dir_all(&temp_dir).await;
     }
@@ -823,7 +740,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_index_manager_migrate_v4_to_v5() {
+    async fn test_index_manager_migrate_v4_to_v6() {
         let unique = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -839,7 +756,7 @@ mod tests {
         let v4_json = r#"{"version":4,"last_updated":"2025-02-14T00:00:00Z","wallpapers_by_language":{"zh-CN":{"20250214":{"t":"Test","c":"Copyright","l":"https://example.com","d":"20250214","u":"/th?id=OHR.Test"}}}}"#;
         fs::write(&index_path, v4_json).await.unwrap();
 
-        // 加载索引 —— 应触发 v4 → v5 迁移
+        // 加载索引 —— 应触发 v4 → v6 迁移
         let manager = IndexManager::new(temp_dir.clone());
         let index = manager.load_index().await.unwrap();
 
@@ -849,7 +766,7 @@ mod tests {
         let zh_wallpapers = index.mkt.get("zh-CN").unwrap();
         assert!(zh_wallpapers.contains_key("20250214"));
 
-        // 验证版本号已升级到 v5
+        // 验证版本号已升级到 v6
         assert_eq!(
             index.version,
             WallpaperIndex::VERSION,
@@ -857,21 +774,8 @@ mod tests {
             WallpaperIndex::VERSION
         );
 
-        // 验证备份文件已创建
-        assert!(
-            backup_path.exists(),
-            "应创建备份文件: {}",
-            backup_path.display()
-        );
-        let backup_content = fs::read_to_string(&backup_path).await.unwrap();
-        assert!(
-            backup_content.contains("wallpapers_by_language"),
-            "备份文件应保留原始 v4 内容"
-        );
-        assert!(
-            backup_content.contains("\"version\":4"),
-            "备份文件应保留 v4 版本号"
-        );
+        assert!(!backup_path.exists());
+        assert_eq!(index.version, 6);
 
         // 验证磁盘上的 JSON 已迁移为新字段名 "mkt"
         let migrated_json = fs::read_to_string(&index_path).await.unwrap();
@@ -886,7 +790,7 @@ mod tests {
             migrated_json
         );
 
-        // 验证再次加载不会重复迁移（直接走 v5 分支）
+        // 验证再次加载不会重复迁移（直接走 v6 分支）
         let manager2 = IndexManager::new(temp_dir.clone());
         let index2 = manager2.load_index().await.unwrap();
         assert_eq!(index2.version, WallpaperIndex::VERSION);
@@ -907,18 +811,38 @@ mod tests {
 
         let index_path = temp_dir.join("index.json");
 
-        // 创建一个无效的 JSON 文件
-        fs::write(&index_path, "invalid json content")
+        let manager = IndexManager::new(temp_dir.clone());
+        let wallpaper = LocalWallpaper {
+            title: "Sample".into(),
+            copyright: String::new(),
+            copyright_link: String::new(),
+            end_date: "20240102".into(),
+            urlbase: String::new(),
+        };
+        for contents in [
+            "invalid json content",
+            r#"{"version":7,"last_updated":"2024-01-01T00:00:00Z","mkt":{}}"#,
+            r#"{"version":5,"mkt":{}}"#,
+            r#"{"version":5,"last_updated":"2024-01-01T00:00:00Z","mkt":{"zh-CN":{"20240101":{"t":"title","c":"","l":"","d":"20240102"}}}}"#,
+        ] {
+            // 即便首次读取时已有有效缓存，写入也必须检测外部文件变化。
+            fs::write(
+                &index_path,
+                serde_json::to_vec(&WallpaperIndex::new()).unwrap(),
+            )
             .await
             .unwrap();
-
-        // 尝试加载（应该返回空索引，因为解析失败）
-        let manager = IndexManager::new(temp_dir.clone());
-        let index = manager.load_index().await.unwrap();
-
-        // 应该返回空索引（默认值）
-        assert_eq!(index.version, WallpaperIndex::VERSION);
-        assert!(index.mkt.is_empty());
+            manager.load_index().await.unwrap();
+            fs::write(&index_path, contents).await.unwrap();
+            assert!(
+                manager
+                    .upsert_wallpapers(vec![wallpaper.clone()], "zh-CN")
+                    .await
+                    .is_err()
+            );
+            assert!(manager.load_index().await.is_err());
+            assert_eq!(fs::read_to_string(&index_path).await.unwrap(), contents);
+        }
 
         // 清理
         let _ = fs::remove_dir_all(&temp_dir).await;
@@ -984,7 +908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_available_mkt_keys_returns_sorted_keys() {
+    async fn missing_market_never_reuses_other_markets() {
         let unique = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1002,7 +926,7 @@ mod tests {
             urlbase: "/th?id=OHR.KeyOrder".to_string(),
         };
 
-        // 有意按非字典序写入语言 key，验证返回顺序稳定。
+        // 即使存在多个其他市场的本地数据也不能替代请求的市场。
         manager
             .upsert_wallpapers(vec![wallpaper.clone()], "zh-CN")
             .await
@@ -1016,8 +940,14 @@ mod tests {
             .await
             .unwrap();
 
-        let keys = manager.get_available_mkt_keys().await.unwrap();
-        assert_eq!(keys, vec!["en-US", "ja-JP", "zh-CN"]);
+        assert!(
+            manager
+                .get_all_wallpapers("de-DE")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(manager.get_all_wallpapers("zh-CN").await.unwrap().len(), 1);
 
         // 清理
         let _ = fs::remove_dir_all(&temp_dir).await;
@@ -1038,7 +968,8 @@ mod tests {
             .unwrap();
 
         let index = IndexManager::load_external_index(&temp_dir).await.unwrap();
-        assert_eq!(index.version, WallpaperIndex::VERSION);
+        assert_eq!(index.version, 5);
+        assert!(index.uses_date_filenames());
         assert_eq!(index.mkt.len(), 1);
         assert!(index.mkt.contains_key("zh-CN"));
         let zh = index.mkt.get("zh-CN").unwrap();
@@ -1063,7 +994,8 @@ mod tests {
             .unwrap();
 
         let index = IndexManager::load_external_index(&temp_dir).await.unwrap();
-        assert_eq!(index.version, WallpaperIndex::VERSION);
+        assert_eq!(index.version, 4);
+        assert!(index.uses_date_filenames());
         assert!(index.mkt.contains_key("en-US"));
 
         // Source file should NOT be modified (read-only)

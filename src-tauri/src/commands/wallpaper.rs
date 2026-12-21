@@ -1,158 +1,114 @@
-use crate::models::{LocalWallpaper, MarketStatus};
+use crate::models::LocalWallpaper;
 use crate::{
     AppState, download_manager, get_effective_mkt, runtime_state, storage, update_cycle,
     wallpaper_manager,
 };
 use log::{error, info, warn};
-use std::path::Path;
-use std::path::PathBuf;
-use tauri::{Emitter, Manager};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
 
-/// 设置桌面壁纸（异步非阻塞）
+/// 下载后再次校验，避免已存在的链接指向壁纸目录外。
+fn checked_image_path(directory: &Path, path: &Path) -> Result<PathBuf, String> {
+    let target = path
+        .canonicalize()
+        .map_err(|e| format!("无法解析目标路径: {e}"))?;
+    if target.parent() != Some(directory)
+        || target.file_name() != path.file_name()
+        || !target.is_file()
+    {
+        return Err("目标必须是壁纸目录中的普通图片文件".into());
+    }
+    Ok(target)
+}
+
+/// 校验当前市场的索引和目录，再按需下载横屏原图。
+async fn prepare_landscape(
+    app: &AppHandle,
+    directory: &Path,
+    mkt: &str,
+    path: &Path,
+) -> Result<(LocalWallpaper, PathBuf), String> {
+    let (wallpaper, portrait) = storage::wallpaper_for_file(directory, path, mkt)
+        .await
+        .map_err(|e| e.to_string())?;
+    if portrait {
+        return Err("请指定横屏壁纸文件".into());
+    }
+    let target = directory.join(path.file_name().ok_or("无效的壁纸路径")?);
+    download_manager::download_wallpaper_if_needed(&target, directory, app).await?;
+    Ok((wallpaper, checked_image_path(directory, &target)?))
+}
+
+/// 重试下载当前市场的壁纸，不改变系统桌面或手动设置记录。
+#[tauri::command]
+pub(crate) async fn retry_wallpaper_download(
+    file_path: String,
+    state: tauri::State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let directory = state.wallpaper_directory.lock().await.clone();
+    let directory = directory
+        .canonicalize()
+        .map_err(|e| format!("无法解析壁纸目录: {e}"))?;
+    let mkt = get_effective_mkt(&state).await;
+    let (wallpaper, _) = prepare_landscape(&app, &directory, &mkt, Path::new(&file_path)).await?;
+    crate::image_migration::after_download(&app, &directory, Some(&wallpaper.end_date)).await;
+    Ok(())
+}
+
+/// 按请求顺序设置壁纸，等待系统确认后再返回结果。
 #[tauri::command]
 pub(crate) async fn set_desktop_wallpaper(
     file_path: String,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: AppHandle,
 ) -> Result<(), String> {
-    let path = PathBuf::from(&file_path);
-
-    let base_dir = {
-        let dir = state.wallpaper_directory.lock().await;
-        dir.clone()
-    };
-    let base_dir_can = base_dir
+    let _apply = state.wallpaper_apply_lock.lock().await;
+    let original_directory = state.wallpaper_directory.lock().await.clone();
+    let directory = original_directory
         .canonicalize()
         .map_err(|e| format!("无法解析壁纸目录: {e}"))?;
-
-    if !path.exists() {
-        info!(
-            target: "wallpaper",
-            "壁纸文件不存在，尝试按需下载: {}",
-            path.display()
-        );
-        if let Err(e) =
-            download_manager::download_wallpaper_if_needed(&path, &base_dir_can, &app).await
+    let mkt = get_effective_mkt(&state).await;
+    let (wallpaper, target) =
+        prepare_landscape(&app, &directory, &mkt, Path::new(&file_path)).await?;
+    let orientations = wallpaper_manager::get_screen_orientations(&app)
+        .await
+        .map_err(|e| e.to_string())?;
+    let portrait = if orientations.iter().any(|s| s.is_portrait) {
+        let file = crate::image_migration::image_path(&directory, &wallpaper, &mkt, true).await?;
+        match download_manager::download_wallpaper_if_needed(&file, &directory, &app)
+            .await
+            .and_then(|()| checked_image_path(&directory, &file))
         {
-            return Err(format!("文件不存在且下载失败: {}", e));
+            Ok(path) => Some(path),
+            Err(e) => {
+                warn!(target: "wallpaper", "竖屏壁纸不可用，将使用横屏壁纸: {e}");
+                None
+            }
         }
-    }
-
-    let target_can = path
-        .canonicalize()
-        .map_err(|e| format!("无法解析目标路径: {e}"))?;
-
-    if !target_can.starts_with(&base_dir_can) {
-        return Err("目标文件不在壁纸目录下，拒绝设置".into());
-    }
-    if !target_can.is_file() {
-        return Err("目标文件不存在或不是普通文件".into());
-    }
-
-    let target_for_spawn = target_can.clone();
-    let app_clone = app.clone();
-    let (mkt_code, wallpaper_dir_for_record) = {
-        let mkt = get_effective_mkt(&state).await;
-        let dir = state.wallpaper_directory.lock().await.clone();
-        (mkt, dir)
+    } else {
+        None
     };
-    let set_end_date = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|filename| filename.strip_suffix(".jpg"))
-        .map(|s| s.to_string());
 
-    tauri::async_runtime::spawn(async move {
-        let screen_orientations = wallpaper_manager::get_screen_orientations();
-        let has_portrait_screen = screen_orientations.iter().any(|s| s.is_portrait);
+    let current_dir = state.wallpaper_directory.lock().await.clone();
+    if current_dir != original_directory || get_effective_mkt(&state).await != mkt {
+        return Err("壁纸目录或市场已更改，请重新选择壁纸".into());
+    }
+    wallpaper_manager::set_wallpaper(&app, &state, &target, portrait.as_deref())
+        .await
+        .map_err(|e| format!("设置壁纸失败: {e}"))?;
 
-        let base_dir = target_for_spawn.parent().unwrap_or(Path::new(""));
-        let portrait_file = target_for_spawn
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| base_dir.join(format!("{}r.jpg", s)));
-
-        let mut portrait_path = None;
-
-        if has_portrait_screen && let Some(ref portrait_file_path) = portrait_file {
-            if portrait_file_path.exists() {
-                portrait_path = Some(portrait_file_path.clone());
-            } else {
-                info!(
-                    target: "wallpaper",
-                    "竖屏壁纸文件不存在，尝试按需下载: {}",
-                    portrait_file_path.display()
-                );
-                let end_date = target_for_spawn
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string());
-
-                if let Some(_end_date) = end_date {
-                    let wallpaper_dir = base_dir.to_path_buf();
-                    info!(
-                        target: "wallpaper",
-                        "开始下载竖屏壁纸: {}",
-                        portrait_file_path.display()
-                    );
-                    if let Err(e) = download_manager::download_wallpaper_if_needed(
-                        portrait_file_path,
-                        &wallpaper_dir,
-                        &app_clone,
-                    )
-                    .await
-                    {
-                        warn!(target: "wallpaper", "按需下载竖屏壁纸失败: {e}，将仅设置横屏壁纸");
-                    } else if portrait_file_path.exists() {
-                        info!(
-                            target: "wallpaper",
-                            "竖屏壁纸下载成功，将使用竖屏壁纸: {}",
-                            portrait_file_path.display()
-                        );
-                        portrait_path = Some(portrait_file_path.clone());
-                    } else {
-                        warn!(target: "wallpaper", "竖屏壁纸下载完成但文件不存在，将仅设置横屏壁纸");
-                    }
-                }
-            }
+    if let Ok(wallpapers) = storage::get_local_wallpapers(&directory, &mkt).await
+        && let Some(latest) = wallpapers.first()
+    {
+        let mut runtime = runtime_state::load_runtime_state(&app).unwrap_or_default();
+        runtime
+            .manually_set_latest_wallpapers
+            .insert(mkt, latest.end_date.clone());
+        if let Err(e) = runtime_state::save_runtime_state(&app, &runtime) {
+            warn!(target: "wallpaper", "保存手动设置记录失败: {e}");
         }
-
-        if let Err(e) =
-            wallpaper_manager::set_wallpaper(&target_for_spawn, portrait_path.as_deref())
-        {
-            error!(target: "wallpaper", "设置壁纸失败: {e}");
-        } else {
-            let state_clone = app_clone.state::<AppState>();
-            let mut current_path = state_clone.current_wallpaper_path.lock().await;
-            *current_path = Some(target_for_spawn.clone());
-            drop(current_path);
-
-            let _ = app_clone.emit(
-                "current-wallpaper-changed",
-                target_for_spawn.to_string_lossy().to_string(),
-            );
-
-            if let Some(set_end_date) = set_end_date
-                && let Ok(latest_wallpapers) =
-                    storage::get_local_wallpapers(&wallpaper_dir_for_record, &mkt_code).await
-                && let Some(latest) = latest_wallpapers.first()
-            {
-                let mut runtime_state =
-                    runtime_state::load_runtime_state(&app_clone).unwrap_or_default();
-                runtime_state
-                    .manually_set_latest_wallpapers
-                    .insert(mkt_code.clone(), latest.end_date.clone());
-                if let Err(e) = runtime_state::save_runtime_state(&app_clone, &runtime_state) {
-                    warn!(target: "wallpaper", "保存手动设置记录失败: {e}");
-                } else {
-                    info!(target: "wallpaper",
-                        "已记录用户手动设置时的最新壁纸：mkt={}, 设置壁纸={}, 当时最新壁纸={}",
-                        mkt_code, set_end_date, latest.end_date);
-                }
-            }
-        }
-    });
-
+    }
     Ok(())
 }
 
@@ -160,29 +116,52 @@ pub(crate) async fn set_desktop_wallpaper(
 #[tauri::command]
 pub(crate) async fn get_current_wallpaper_path(
     state: tauri::State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<Option<String>, String> {
-    match wallpaper_manager::get_current_wallpaper_path() {
-        Ok(Some(path)) => {
-            let mut current_path = state.current_wallpaper_path.lock().await;
-            *current_path = Some(path.clone());
-            Ok(Some(path.to_string_lossy().to_string()))
-        }
-        Ok(None) => {
-            let current_path = state.current_wallpaper_path.lock().await;
-            Ok(current_path
-                .as_ref()
-                .filter(|path| path.exists())
-                .map(|path| path.to_string_lossy().to_string()))
-        }
-        Err(e) => {
-            warn!(target: "wallpaper", "读取系统当前壁纸失败: {e}");
-            let current_path = state.current_wallpaper_path.lock().await;
-            Ok(current_path
-                .as_ref()
-                .filter(|path| path.exists())
-                .map(|path| path.to_string_lossy().to_string()))
-        }
+    let mut current = state.current_wallpaper_path.lock().await;
+    match wallpaper_manager::get_current_wallpaper_path(&app).await {
+        Ok(Some(path)) => *current = Some(path),
+        Ok(None) => {}
+        Err(e) => warn!(target: "wallpaper", "读取系统当前壁纸失败: {e}"),
     }
+    Ok(current
+        .as_ref()
+        .filter(|path| path.exists())
+        .map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// 文件名仅供 IPC 使用，持久化索引中无需重复保存。
+#[derive(serde::Serialize)]
+pub(crate) struct WallpaperItem {
+    #[serde(flatten)]
+    wallpaper: LocalWallpaper,
+    file_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_file_name: Option<String>,
+}
+
+/// 只检查系统正在使用的旧文件。同一天不同市场的图片不能仅凭日期认定为同一张。
+async fn current_legacy_image(
+    directory: &Path,
+    current: PathBuf,
+    wallpapers: &[LocalWallpaper],
+    mkt: &str,
+) -> Option<(String, String)> {
+    let name = current.file_name()?.to_str()?.to_owned();
+    let stem = name.strip_suffix(".jpg")?;
+    let date = stem.strip_suffix('r').unwrap_or(stem);
+    if !storage::valid_cache_key(date, mkt) || current.parent()? != directory.canonicalize().ok()? {
+        return None;
+    }
+    let wallpaper = wallpapers.iter().find(|w| w.end_date == date)?;
+    let candidate = crate::image_migration::image_path(directory, wallpaper, mkt, date != stem)
+        .await
+        .ok()?;
+    let same = tokio::task::spawn_blocking(move || storage::identical_images(&current, &candidate))
+        .await
+        .ok()?
+        .ok()?;
+    same.then(|| (wallpaper.end_date.clone(), name))
 }
 
 /// 获取已下载的壁纸列表
@@ -190,119 +169,80 @@ pub(crate) async fn get_current_wallpaper_path(
 pub(crate) async fn get_local_wallpapers(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<Vec<LocalWallpaper>, String> {
-    let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
-
-    let mkt = get_effective_mkt(&state).await;
-    let (settings_mkt, resolved_language) = {
+) -> Result<Vec<WallpaperItem>, String> {
+    // 只有 Bing 的实际响应可以覆盖所选市场。本地缺图不能把任意其他市场当成重定向。
+    let (wallpaper_dir, actual_read_mkt) = {
         let settings = state.settings.lock().await;
-        (settings.mkt.clone(), settings.resolved_language.clone())
+        let dir = state.wallpaper_directory.lock().await.clone();
+        let actual = state.last_actual_mkt.lock().await;
+        (
+            dir,
+            crate::utils::effective_mkt(actual.as_deref(), &settings.mkt),
+        )
     };
-
-    info!(
-        target: "commands",
-        "获取本地壁纸列表，mkt: {}, 目录: {}",
-        mkt,
-        wallpaper_dir.display()
-    );
-
-    let mut wallpapers = storage::get_local_wallpapers(&wallpaper_dir, &mkt)
+    crate::image_migration::finish(&app, &wallpaper_dir, None).await;
+    let index = storage::get_index_snapshot(&wallpaper_dir)
         .await
         .map_err(|e| {
             error!(target: "commands", "获取本地壁纸列表失败: {}", e);
             e.to_string()
         })?;
+    let wallpapers = index.get_wallpapers_for_mkt(&actual_read_mkt);
+    info!(target: "commands", "成功获取 {} 张本地壁纸（mkt: {}）", wallpapers.len(), actual_read_mkt);
 
-    let mut actual_read_mkt = mkt.clone();
-
-    if wallpapers.is_empty()
-        && let Ok(available_keys) = storage::get_available_mkt_keys(&wallpaper_dir).await
-        && !available_keys.is_empty()
+    let mut legacy = None;
+    if !wallpapers.is_empty()
+        && let Ok(Some(current)) = wallpaper_manager::get_current_wallpaper_path(&app).await
     {
-        let fallback_mkt = if available_keys.contains(&settings_mkt) {
-            settings_mkt.clone()
-        } else if available_keys.contains(&resolved_language) {
-            resolved_language.clone()
-        } else {
-            available_keys[0].clone()
-        };
-
-        if fallback_mkt != mkt {
-            warn!(
-                target: "commands",
-                "mkt fallback: effective_mkt={} 无数据，回退到 index 中可用的 mkt={}（可用 keys: {:?}）",
-                mkt, fallback_mkt, available_keys
-            );
-            wallpapers = storage::get_local_wallpapers(&wallpaper_dir, &fallback_mkt)
-                .await
-                .map_err(|e| {
-                    error!(target: "commands", "fallback 获取本地壁纸列表失败: {}", e);
-                    e.to_string()
-                })?;
-            actual_read_mkt = fallback_mkt;
+        legacy = current_legacy_image(
+            &wallpaper_dir,
+            current.clone(),
+            &wallpapers,
+            &actual_read_mkt,
+        )
+        .await;
+        // 横图与竖图分别去重，系统当前的竖图不一定沿用横图的市场前缀。
+        if legacy.is_none()
+            && let Some(name) = current.file_name().and_then(|s| s.to_str())
+            && name.ends_with("r.jpg")
+            && let Some((date, _)) = name.split_once('_')
+            && let Some(item) = index
+                .mkt
+                .get(&actual_read_mkt)
+                .and_then(|group| group.get(date))
+            && index.image_name(item, &actual_read_mkt, true) == name
+            && current.parent() == wallpaper_dir.canonicalize().ok().as_deref()
+        {
+            legacy = Some((date.to_owned(), name.to_owned()));
         }
     }
-
-    let old_effective = {
-        let guard = state.last_actual_mkt.lock().await;
-        guard.clone().unwrap_or_else(|| settings_mkt.clone())
-    };
-    let old_mismatch = old_effective != settings_mkt;
-    let new_mismatch = actual_read_mkt != settings_mkt;
-    let new_actual_mkt = if new_mismatch {
-        Some(actual_read_mkt.clone())
-    } else {
-        None
-    };
-
-    if old_effective != actual_read_mkt {
-        *state.last_actual_mkt.lock().await = new_actual_mkt.clone();
-
-        if let Ok(mut runtime_state) = runtime_state::load_runtime_state(&app) {
-            runtime_state.last_actual_mkt = new_actual_mkt;
-            if let Err(e) = runtime_state::save_runtime_state(&app, &runtime_state) {
-                warn!(target: "commands", "持久化同步 last_actual_mkt 失败: {}", e);
-            }
-        }
-    }
-
-    if new_mismatch != old_mismatch {
-        let status = MarketStatus {
-            requested_mkt: settings_mkt.clone(),
-            effective_mkt: actual_read_mkt.clone(),
-            is_mismatch: new_mismatch,
-        };
-        if let Err(e) = app.emit("mkt-status-changed", &status) {
-            warn!(target: "commands", "发送 mkt-status-changed 事件失败: {}", e);
-        }
-    }
-
-    info!(
-        target: "commands",
-        "成功获取 {} 张本地壁纸（mkt: {}）",
-        wallpapers.len(),
-        actual_read_mkt
-    );
-
-    if wallpapers.is_empty() {
-        warn!(
-            target: "commands",
-            "当前 mkt ({}) 的壁纸列表为空（fallback 后仍无数据），将触发异步更新",
-            actual_read_mkt
-        );
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = update_cycle::try_trigger_update_if_empty(&app_clone, &actual_read_mkt).await;
-        });
-    }
-
     let mut missing_wallpapers = Vec::new();
-    for wallpaper in &wallpapers {
-        let path = storage::get_wallpaper_path(&wallpaper_dir, &wallpaper.end_date);
+    let scope = app.asset_protocol_scope();
+    let mut items = Vec::with_capacity(wallpapers.len());
+    for wallpaper in wallpapers {
+        let file_name = index.image_name(&wallpaper, &actual_read_mkt, false);
+        let path = wallpaper_dir.join(&file_name);
+        // 用户选择的自定义目录在重启后不保留临时授权，只授权索引内的图片。
+        if path.is_symlink() {
+            return Err(format!("壁纸不能是符号链接: {}", path.display()));
+        }
+        if !scope.is_allowed(&path) {
+            scope
+                .allow_file(&path)
+                .map_err(|e| format!("无法授权壁纸预览: {e}"))?;
+        }
         if !path.exists() {
             warn!(target: "commands", "壁纸文件不存在，将触发重新下载: {}", path.display());
-            missing_wallpapers.push(wallpaper.clone());
+            missing_wallpapers.push((wallpaper.clone(), file_name.clone()));
         }
+        items.push(WallpaperItem {
+            legacy_file_name: legacy
+                .as_ref()
+                .filter(|(date, _)| date == &wallpaper.end_date)
+                .map(|(_, name)| name.clone()),
+            wallpaper,
+            file_name,
+        });
     }
 
     if !missing_wallpapers.is_empty() {
@@ -323,5 +263,61 @@ pub(crate) async fn get_local_wallpapers(
         });
     }
 
-    Ok(wallpapers)
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_image_must_match_directory_orientation_and_contents() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("legacy-current-{unique}"));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let items = [LocalWallpaper {
+            end_date: "20260326".into(),
+            title: String::new(),
+            copyright: String::new(),
+            copyright_link: String::new(),
+            urlbase: "/th?id=OHR.Test".into(),
+        }];
+        let old = folder.join("20260326r.jpg");
+        let portrait = storage::get_wallpaper_path(&folder, &items[0], "zh-CN", true);
+        let landscape = storage::get_wallpaper_path(&folder, &items[0], "zh-CN", false);
+        std::fs::write(&old, b"image").unwrap();
+        std::fs::write(&landscape, b"image").unwrap();
+        std::fs::write(&portrait, b"other").unwrap();
+        let lookup = |path| current_legacy_image(&folder, path, &items, "zh-CN");
+        assert_eq!(lookup(old.clone()).await, None);
+        std::fs::copy(&old, &portrait).unwrap();
+        assert_eq!(
+            lookup(old.clone()).await,
+            Some(("20260326".into(), "20260326r.jpg".into()))
+        );
+        assert_eq!(lookup(portrait).await, None);
+        let sub = folder.join("another");
+        std::fs::create_dir(&sub).unwrap();
+        let other = sub.join("20260326r.jpg");
+        std::fs::copy(old, &other).unwrap();
+        assert_eq!(lookup(other).await, None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_inside_the_wallpaper_directory_are_accepted() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("icons")
+            .canonicalize()
+            .unwrap();
+        let icon = directory.join("tray-icon-macos@2x.png");
+        assert_eq!(checked_image_path(&directory, &icon).unwrap(), icon);
+        assert!(checked_image_path(&directory, &directory).is_err());
+        assert!(checked_image_path(&directory, &directory.join("missing.jpg")).is_err());
+        assert!(checked_image_path(&directory, &directory.join("../Cargo.toml")).is_err());
+    }
 }

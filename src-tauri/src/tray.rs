@@ -365,25 +365,12 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         load_tray_image(icon_bytes)?
     };
 
-    let tray_builder = {
-        let builder = TrayIconBuilder::new()
-            .menu(&menu)
-            .icon(icon)
-            .tooltip("Bing Wallpaper Now")
-            .show_menu_on_left_click(false);
-
-        // macOS 设置模板图标以支持深色/浅色模式自动切换
-        #[cfg(target_os = "macos")]
-        {
-            builder.icon_as_template(true)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            builder
-        }
-    };
-
-    let tray = tray_builder
+    let tray = TrayIconBuilder::new()
+        .menu(&menu)
+        // macOS 按透明度绘制模板图标，Windows 原样显示上面选取的主题图标。
+        .icon_templated(icon)
+        .tooltip("Bing Wallpaper Now")
+        .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button, .. } = event
                 && button == tauri::tray::MouseButton::Left
@@ -414,63 +401,17 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
         })
-        .on_menu_event(|app, event| {
-            info!(target: "tray", "托盘菜单事件: {}", event.id().as_ref());
-            match event.id().as_ref() {
-                "show" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
-                "refresh" => {
-                    // 异步触发一次强制更新
-                    let app_handle = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::update_cycle::run_update_cycle_internal(&app_handle, true).await;
-                    });
-                }
-                "open_folder" => {
-                    // 通过事件通知前端打开目录（复用前端已有逻辑）
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                    let _ = app.emit("open-folder", ());
-                }
-                "settings" => {
-                    // 显示主窗口并向前端发送事件，前端可监听此事件弹出设置
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                    let _ = app.emit("open-settings", ());
-                }
-                "about" => {
-                    // 显示主窗口并向前端发送事件，前端可监听此事件弹出关于对话框
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                    let _ = app.emit("open-about", ());
-                }
-                "check_updates" => {
-                    // 通知前端执行更新检查。
-                    // 实际检查逻辑由前端 useUpdateCheck 通过 @tauri-apps/plugin-updater 完成
-                    if let Err(e) = app.emit("tray-check-updates", ()) {
-                        warn!(target: "tray", "Failed to emit tray-check-updates event: {}", e);
-                    }
-                }
-                "quit" => {
-                    // 优雅退出应用
-                    app.exit(0);
-                }
-                _ => {
-                    warn!(target: "tray", "未知的托盘菜单事件: {}", event.id().as_ref());
-                }
-            }
-        })
+        .on_menu_event(handle_menu_event)
         .build(app)?;
+
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(app.config()) {
+        tray.set_visible(false)?;
+        let settings = menu.get("settings").expect("missing tray settings item");
+        app.manage(tauri::menu::MenuEvent {
+            id: settings.id().clone(),
+        });
+    }
 
     // 保存托盘图标引用到 AppState（使用 try_lock，避免阻塞）
     {
@@ -488,6 +429,72 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     info!(target: "tray", "托盘菜单设置完成");
     Ok(())
+}
+
+fn show_window_from_menu(app: &AppHandle) {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(app.config()) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Dispatch tray menu selections. Native tests use this same handler with the real settings item ID.
+pub(crate) fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
+    info!(target: "tray", "托盘菜单事件: {}", event.id().as_ref());
+    match event.id().as_ref() {
+        "show" => {
+            show_window_from_menu(app);
+        }
+        "refresh" => {
+            // 异步触发一次强制更新
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::update_cycle::run_update_cycle_internal(&app_handle, true).await;
+            });
+        }
+        "open_folder" => {
+            // 通过事件通知前端打开目录（复用前端已有逻辑）
+            show_window_from_menu(app);
+            let _ = app.emit("open-folder", ());
+        }
+        "settings" => {
+            // 显示主窗口并向前端发送事件，前端可监听此事件弹出设置
+            show_window_from_menu(app);
+            let _ = app.emit("open-settings", ());
+        }
+        "about" => {
+            // 显示主窗口并向前端发送事件，前端可监听此事件弹出关于对话框
+            show_window_from_menu(app);
+            let _ = app.emit("open-about", ());
+        }
+        "check_updates" => {
+            // 通知前端执行更新检查。
+            // 实际检查逻辑由前端 useUpdateCheck 通过 @tauri-apps/plugin-updater 完成
+            if let Err(e) = app.emit("tray-check-updates", ()) {
+                warn!(target: "tray", "Failed to emit tray-check-updates event: {}", e);
+            }
+        }
+        "quit" => {
+            // 优雅退出应用
+            app.exit(0);
+        }
+        _ => {
+            warn!(target: "tray", "未知的托盘菜单事件: {}", event.id().as_ref());
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_template_icon_preserves_the_alpha_mask() {
+    let icon = load_tray_image(include_bytes!("../icons/tray-icon-macos@2x.png")).unwrap();
+    let (pixels, _) = icon.rgba().as_chunks::<4>();
+    assert!(pixels.iter().any(|pixel| pixel[3] == 0));
+    assert!(pixels.iter().any(|pixel| pixel[3] == 255));
 }
 
 #[cfg(all(test, target_os = "windows"))]

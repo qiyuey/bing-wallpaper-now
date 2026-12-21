@@ -1,9 +1,10 @@
-use crate::AppState;
 use crate::update_cycle;
+use crate::{AppState, models::AppSettings};
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Timelike};
 use log::{error, info, warn};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+use tokio::sync::watch;
 
 /// 一小时（秒）。
 const HOUR_SECS: u64 = 3600;
@@ -46,10 +47,47 @@ fn compute_sleep_duration(
     normal.min(Duration::from_secs(catchup_secs))
 }
 
+#[derive(Debug, PartialEq)]
+enum UpdateTrigger {
+    Timer,
+    SourceChanged,
+    ApplyEnabled,
+}
+
+/// 关闭自动应用只影响设置桌面的步骤。保持当前定时器，不因设置变动推迟下一次同步。
+async fn next_trigger(
+    rx: &mut watch::Receiver<AppSettings>,
+    previous: &mut AppSettings,
+    delay: Duration,
+) -> Result<UpdateTrigger, watch::error::RecvError> {
+    let timer = tokio::time::sleep(delay);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            _ = &mut timer => return Ok(UpdateTrigger::Timer),
+            changed = rx.changed() => {
+                changed?;
+                let current = rx.borrow_and_update().clone();
+                let source_changed = current.mkt != previous.mkt
+                    || current.save_directory != previous.save_directory;
+                let enabled = current.auto_update && !previous.auto_update;
+                *previous = current;
+                if source_changed {
+                    return Ok(UpdateTrigger::SourceChanged);
+                }
+                if enabled {
+                    return Ok(UpdateTrigger::ApplyEnabled);
+                }
+            }
+        }
+    }
+}
+
 /// 启动自动更新任务（响应设置变更，可取消）
 pub(crate) fn start_auto_update_task(app: AppHandle) {
     let state = app.state::<AppState>();
     let mut rx = state.settings_rx.clone();
+    let mut previous = rx.borrow_and_update().clone();
 
     // 如已有旧任务，先取消（不需要获取 runtime handle）
     tauri::async_runtime::block_on(async {
@@ -57,12 +95,9 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
         h.abort();
         let app_clone = app.clone();
         let new_handle = tauri::async_runtime::spawn(async move {
-            // 初始立即执行一次更新（强制更新，确保首次启动时能获取数据）
-            // 检查索引是否为空，如果为空则强制更新
-            update_cycle::check_and_trigger_update_if_needed(&app_clone).await;
+            // 启动时立即同步，空索引不会命中缓存。
+            update_cycle::run_update_cycle(&app_clone).await;
 
-            // 标记是否是第一次收到设置变更（启动时的初始化不算）
-            let mut is_first_change = true;
             // 当日壁纸尚未获取成功时的连续失败次数（追赶模式退避档位用）
             let mut consecutive_today_failures: u32 = 0;
 
@@ -123,8 +158,8 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
                     );
                 }
 
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_dur) => {
+                match next_trigger(&mut rx, &mut previous, sleep_dur).await {
+                    Ok(UpdateTrigger::Timer) => {
                         let after_sleep_now = Local::now();
                         // 零点窗口（00:00~00:05）内执行每日对齐更新，并在失败时快速重试
                         if after_sleep_now.hour() == 0 && after_sleep_now.minute() <= 5 {
@@ -147,14 +182,27 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
                                     let base_backoff = 1 << attempt; // 指数退避：1, 2, 4, 8, 16, 32, 64, 128, 256, 512
                                     let backoff = base_backoff.min(MAX_BACKOFF_SECS); // 限制最大 60 秒
                                     warn!(target:"auto_update","零点重试第 {} 次，{}s 后执行", attempt + 1, backoff);
-                                    tokio::time::sleep(Duration::from_secs(backoff)).await;
-
-                                    update_cycle::run_update_cycle(&app_clone).await;
+                                    // 零点重试期间也要响应来源切换，避免离线时等待全部重试完成。
+                                    let Ok(trigger) = next_trigger(
+                                        &mut rx,
+                                        &mut previous,
+                                        Duration::from_secs(backoff),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    update_cycle::run_update_cycle_internal(
+                                        &app_clone,
+                                        trigger == UpdateTrigger::SourceChanged,
+                                    )
+                                    .await;
                                     let now_retry = Local::now();
                                     let after_cycle_success = {
                                         let state_ref = app_clone.state::<AppState>();
                                         let guard = state_ref.last_update_time.lock().await;
-                                        guard.map(|dt| dt.date_naive()) == Some(now_retry.date_naive())
+                                        guard.map(|dt| dt.date_naive())
+                                            == Some(now_retry.date_naive())
                                     };
                                     if after_cycle_success {
                                         info!(target:"auto_update","零点重试第 {} 次成功", attempt + 1);
@@ -187,34 +235,16 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
                                 consecutive_today_failures.saturating_add(1);
                         }
                     }
-                    changed = rx.changed() => {
-                        if changed.is_err() {
-                            error!(target: "update", "settings watch channel closed");
-                            break;
-                        }
-
-                        // 跳过第一次设置变更（启动时的初始化）
-                        if is_first_change {
-                            is_first_change = false;
-                            continue;
-                        }
-
-                        let latest = rx.borrow().clone();
-                        if !latest.auto_update {
-                            info!(target: "update", "自动应用已关闭（仍会获取新壁纸），等待重新开启...");
-                            loop {
-                                if rx.changed().await.is_err() { break; }
-                                let s = rx.borrow().clone();
-                                if s.auto_update {
-                                    info!(target: "update", "自动应用重新开启，立即执行一次");
-                                    update_cycle::run_update_cycle(&app_clone).await;
-                                    break;
-                                }
-                            }
-                        } else {
-                            info!(target: "update", "设置改变，立即执行更新");
-                            update_cycle::run_update_cycle(&app_clone).await;
-                        }
+                    Ok(UpdateTrigger::SourceChanged) => {
+                        // 即使新市场有今天的缓存，也要重新确认实际返回的市场。
+                        update_cycle::run_update_cycle_internal(&app_clone, true).await;
+                    }
+                    Ok(UpdateTrigger::ApplyEnabled) => {
+                        update_cycle::run_update_cycle(&app_clone).await;
+                    }
+                    Err(_) => {
+                        error!(target: "update", "settings watch channel closed");
+                        break;
                     }
                 }
             }
@@ -226,6 +256,57 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_auto_apply_preserves_the_sync_deadline() {
+        let mut settings = AppSettings::default();
+        let (tx, mut rx) = watch::channel(settings.clone());
+        let started = tokio::time::Instant::now();
+        let delay = Duration::from_secs(HOUR_SECS);
+        let changes = async {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            tx.send_modify(|value| {
+                value.auto_update = false;
+                value.new_wallpaper_notification = true;
+            });
+        };
+        let (trigger, _) = tokio::join!(next_trigger(&mut rx, &mut settings, delay), changes);
+        assert_eq!(trigger.unwrap(), UpdateTrigger::Timer);
+        assert!(!settings.auto_update);
+        assert!(settings.new_wallpaper_notification);
+        assert_eq!(started.elapsed(), delay);
+
+        tx.send_modify(|value| value.auto_update = true);
+        assert_eq!(
+            next_trigger(&mut rx, &mut settings, delay).await.unwrap(),
+            UpdateTrigger::ApplyEnabled
+        );
+        assert_eq!(started.elapsed(), delay);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_market_refreshes_even_when_auto_apply_is_off() {
+        let mut settings = AppSettings {
+            auto_update: false,
+            mkt: "zh-CN".into(),
+            ..AppSettings::default()
+        };
+        let (tx, mut rx) = watch::channel(settings.clone());
+        tx.send_modify(|value| value.mkt = "en-US".into());
+        let trigger = next_trigger(&mut rx, &mut settings, Duration::from_secs(HOUR_SECS))
+            .await
+            .unwrap();
+        assert_eq!(trigger, UpdateTrigger::SourceChanged);
+        assert_eq!(settings.mkt, "en-US");
+        assert!(!settings.auto_update);
+        tx.send_modify(|value| value.save_directory = Some("/tmp/new".into()));
+        assert_eq!(
+            next_trigger(&mut rx, &mut settings, Duration::from_secs(HOUR_SECS))
+                .await
+                .unwrap(),
+            UpdateTrigger::SourceChanged
+        );
+    }
 
     #[test]
     fn normal_mode_uses_full_hour_when_far_from_midnight() {

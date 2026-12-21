@@ -9,22 +9,24 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 /// 全局 HTTP 客户端，复用连接池
-static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+pub(crate) static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
-        .user_agent("BingWallpaperNow/0.3.1")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("BingWallpaperNow/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("Failed to create HTTP client")
 });
 
 /// 按需下载单个壁纸
 ///
-/// 从文件路径中提取 end_date，查找对应的元数据并下载图片。
+/// 校验图片所属市场和图源后下载图片。
 /// 如果文件已存在则直接返回成功。
 ///
 /// # Arguments
-/// * `file_path` - 壁纸文件路径（例如：/path/to/20251031.jpg）
+/// * `file_path` - 壁纸文件路径（含日期、市场、图源标识）
 /// * `wallpaper_dir` - 壁纸存储目录
 /// * `app` - Tauri app handle
 ///
@@ -37,59 +39,18 @@ pub(crate) async fn download_wallpaper_if_needed(
 ) -> std::result::Result<(), String> {
     use crate::{AppState, bing_api, storage};
 
-    if file_path.exists() {
-        return Ok(());
-    }
-
-    // 验证文件路径是否在壁纸目录下（安全性检查）
-    if let Some(parent) = file_path.parent() {
-        if let (Ok(parent_can), Ok(dir_can)) = (parent.canonicalize(), wallpaper_dir.canonicalize())
-        {
-            if !parent_can.starts_with(&dir_can) {
-                return Err(format!(
-                    "文件路径不在壁纸目录下: {} (期望在: {})",
-                    file_path.display(),
-                    wallpaper_dir.display()
-                ));
-            }
-        } else if parent != wallpaper_dir {
-            return Err(format!(
-                "文件路径的父目录不匹配: {} (期望: {})",
-                parent.display(),
-                wallpaper_dir.display()
-            ));
-        }
-    } else {
-        return Err(format!("无法确定文件路径的父目录: {}", file_path.display()));
-    }
-
-    let filename = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无法从路径中提取文件名".to_string())?;
-
-    let is_portrait = filename.ends_with("r.jpg");
-    let end_date = if is_portrait {
-        filename
-            .strip_suffix("r.jpg")
-            .ok_or_else(|| format!("文件名格式不正确，应为 YYYYMMDDr.jpg: {}", filename))?
-    } else {
-        filename
-            .strip_suffix(".jpg")
-            .ok_or_else(|| format!("文件名格式不正确，应为 YYYYMMDD.jpg: {}", filename))?
-    };
-
     let app_state = app.state::<AppState>();
     let mkt = crate::get_effective_mkt(&app_state).await;
-
-    let wallpapers = storage::get_local_wallpapers(wallpaper_dir, &mkt)
+    let (wallpaper, is_portrait) = storage::wallpaper_for_file(wallpaper_dir, file_path, &mkt)
         .await
-        .map_err(|e| format!("获取壁纸列表失败: {}", e))?;
-
-    let wallpaper = wallpapers
-        .iter()
-        .find(|w| w.end_date == end_date)
-        .ok_or_else(|| format!("未找到 end_date 为 {} 的壁纸元数据", end_date))?;
+        .map_err(|e| e.to_string())?;
+    if file_path.is_symlink() {
+        return Err("壁纸不能是符号链接".into());
+    }
+    if file_path.is_file() {
+        return Ok(());
+    }
+    let end_date = &wallpaper.end_date;
 
     if wallpaper.urlbase.is_empty() {
         info!(
@@ -115,7 +76,12 @@ pub(crate) async fn download_wallpaper_if_needed(
     match download_image(&image_url, file_path).await {
         Ok(()) => {
             info!(target: "commands", "成功按需下载壁纸: {}", file_path.display());
-            let _ = app.emit("image-downloaded", end_date);
+            if !is_portrait {
+                let _ = app.emit(
+                    "image-downloaded",
+                    file_path.file_name().unwrap_or_default().to_string_lossy(),
+                );
+            }
             Ok(())
         }
         Err(e) => {
@@ -130,12 +96,45 @@ pub(crate) async fn download_wallpaper_if_needed(
     }
 }
 
+fn download_lock(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Weak};
+    use tokio::sync::Mutex;
+
+    type Locks = HashMap<std::path::PathBuf, Weak<Mutex<()>>>;
+    static LOCKS: LazyLock<std::sync::Mutex<Locks>> = LazyLock::new(Default::default);
+    let key = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// 下载图片到指定路径（使用全局客户端）
 ///
 /// # Arguments
 /// * `url` - 图片 URL
 /// * `save_path` - 保存路径
 pub async fn download_image(url: &str, save_path: &Path) -> Result<()> {
+    // 先创建目录，使首次下载与并发请求使用相同的规范化路径（包括 Windows 前缀）。
+    if let Some(parent) = save_path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .context("Failed to create parent directory")?;
+    }
+
+    // 同一张图可能同时被列表加载、通知和手动设置请求，按目标路径串行化写入。
+    let lock = download_lock(save_path);
+    let _guard = lock.lock().await;
     download_image_with_retry(url, save_path, 3).await
 }
 
@@ -204,13 +203,6 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // 创建父目录(如果不存在)
-    if let Some(parent) = save_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .context("Failed to create parent directory")?;
-    }
-
     // 使用全局客户端发起请求，提供更详细的错误信息
     let mut response = HTTP_CLIENT.get(url).send().await.map_err(|e| {
         // 提供更详细的错误信息，帮助诊断问题
@@ -234,120 +226,54 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
 
     let content_length = response.content_length();
 
-    // 流式下载：边下载边写入磁盘，减少内存占用
-    let temp_path = save_path.with_extension("tmp");
-    let mut file = fs::File::create(&temp_path)
-        .await
-        .context("Failed to create temporary file")?;
-
+    // 每次尝试独占一个临时文件。读写失败、超时或任务被取消时由 TempPath 清理。
+    let folder = save_path.parent().unwrap_or(Path::new(".")).to_owned();
+    let temp = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".bwn-")
+            .suffix(".tmp")
+            .tempfile_in(folder)
+    })
+    .await?
+    .context("Failed to create temporary file")?;
+    let (file, temp_path) = temp.into_parts();
+    let mut file = fs::File::from_std(file);
     while let Some(chunk) = response.chunk().await.context("Failed to read chunk")? {
         file.write_all(&chunk)
             .await
             .context("Failed to write chunk")?;
     }
-
-    // 确保数据写入磁盘
+    file.flush().await?;
     file.sync_all().await.context("Failed to sync file")?;
-
-    // 校验 1: Content-Length (如果服务器提供了)
-    if let Some(expected_len) = content_length {
-        let metadata = file.metadata().await?;
-        if metadata.len() != expected_len {
-            // 删除不完整的文件
-            let _ = fs::remove_file(&temp_path).await;
-            anyhow::bail!(
-                "文件大小不匹配: 期望={}, 实际={}",
-                expected_len,
-                metadata.len()
-            );
-        }
-    }
-
-    // 校验 2: 图片格式有效性 (尝试解析图片头)
-    // 使用 spawn_blocking 因为 image crate 操作是阻塞的
-    let temp_path_clone = temp_path.clone();
-    let validation_result = tokio::task::spawn_blocking(move || {
-        // 使用 image crate 尝试读取图片头信息
-        match image::ImageReader::open(&temp_path_clone) {
-            Ok(reader) => match reader.with_guessed_format() {
-                Ok(reader) => match reader.into_dimensions() {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(anyhow::anyhow!("无效的图片文件(无法获取尺寸): {}", e)),
-                },
-                Err(e) => Err(anyhow::anyhow!("无法识别图片格式: {}", e)),
-            },
-            Err(e) => Err(anyhow::anyhow!("无法打开文件: {}", e)),
-        }
-    })
-    .await;
-
-    // 处理 spawn_blocking 的 JoinError (Result<Result<()>>)
-    let validation_result = match validation_result {
-        Ok(res) => res,
-        Err(e) => Err(anyhow::anyhow!("校验任务执行失败: {}", e)),
-    };
-
-    if let Err(e) = validation_result {
-        log::warn!(
-            "文件校验失败，将删除临时文件: {}, 错误: {}",
-            temp_path.display(),
-            e
+    if let Some(expected) = content_length {
+        let actual = file.metadata().await?.len();
+        anyhow::ensure!(
+            actual == expected,
+            "文件大小不匹配: 期望={expected}, 实际={actual}"
         );
-        let _ = fs::remove_file(&temp_path).await;
-        return Err(e);
     }
+    drop(file);
 
-    log::debug!("文件校验通过: {}", temp_path.display());
-
-    // 原子重命名为最终文件名
-    fs::rename(&temp_path, save_path)
-        .await
-        .context("Failed to rename temporary file")?;
-
-    Ok(())
+    // 只有通过图片校验后才能提交，保留下载期间其他进程写入的目标文件。
+    let target = save_path.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        anyhow::ensure!(
+            crate::storage::valid_replacement(&temp_path).context("无效的图片文件")?,
+            "无效的图片文件"
+        );
+        temp_path
+            .persist_noclobber(target)
+            .context("Failed to save wallpaper")?;
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_http::{jpeg, serve_once};
     use std::time::SystemTime;
-
-    /// 用于测试的下载函数，使用更短的超时时间（1秒）
-    async fn download_image_fast_timeout(url: &str, save_path: &Path) -> Result<()> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(1))
-            .connect_timeout(Duration::from_millis(500))
-            .build()
-            .context("Failed to create test HTTP client")?;
-
-        if save_path.exists() {
-            return Ok(());
-        }
-
-        if let Some(parent) = save_path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .context("Failed to create parent directory")?;
-        }
-
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .context("Failed to send request")?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to download image: HTTP {}", response.status());
-        }
-
-        let bytes = response.bytes().await.context("Failed to read bytes")?;
-        fs::write(save_path, &bytes)
-            .await
-            .context("Failed to write file")?;
-
-        Ok(())
-    }
 
     #[test]
     fn test_jpeg_wallpaper_dimensions_with_minimal_codecs() {
@@ -377,7 +303,16 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Real Bing image download. Run with BING_TEST=1 cargo test -- --ignored"]
     async fn test_download_image_creates_file() {
+        if std::env::var("BING_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let archive = crate::bing_api::fetch_bing_images(1, 0, "zh-CN")
+            .await
+            .expect("fetch today's Bing image");
+        let image = archive.images.first().expect("Bing returned no images");
+        let url = crate::bing_api::get_wallpaper_url(&image.urlbase, "UHD");
         let unique = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -387,113 +322,81 @@ mod tests {
 
         let save_path = temp_dir.join("test.jpg");
 
-        // 使用一个小的测试图片 URL（Bing API）
-        let url = "https://www.bing.com/th?id=OHR.BingWallpaper_ZH-CN0000000000_UHD.jpg";
+        download_image(&url, &save_path)
+            .await
+            .expect("download Bing wallpaper");
+        assert!(save_path.is_file());
+        // 即使不再提供有效网络地址，第二次请求也应直接使用缓存。
+        download_image("invalid-url", &save_path)
+            .await
+            .expect("reuse cached wallpaper");
 
-        // 实际下载测试（仅在显式启用时运行）
-        if std::env::var("BING_TEST").ok().as_deref() == Some("1") {
-            let result = download_image(url, &save_path).await;
-            assert!(result.is_ok());
-            assert!(save_path.exists());
+        // 清理
+        let _ = fs::remove_dir_all(&temp_dir).await;
+    }
 
-            // 验证可以跳过已存在的文件
-            let result2 = download_image(url, &save_path).await;
-            assert!(result2.is_ok());
+    #[tokio::test]
+    async fn concurrent_downloads_and_later_reads_use_one_http_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new-library").join("wallpaper.jpg");
+        let body = jpeg(80);
+        let (origin, request) = serve_once("200 OK", &body, None).await;
+        let url = format!("{origin}/wallpaper.jpg");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(download_image(&url, &path), download_image(&url, &path)).unwrap();
+            download_image(&url, &path).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(request.await.unwrap(), "GET /wallpaper.jpg HTTP/1.1\r\n");
+        assert_eq!(fs::read(path).await.unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn failed_transfers_leave_no_partial_files_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("today.jpg");
+        let unrelated = dir.path().join("today.tmp");
+        fs::write(&unrelated, b"keep").await.unwrap();
+        let body = jpeg(120);
+        for (status, bytes, len, expected) in [
+            ("503 Service Unavailable", &b"offline"[..], None, "HTTP 503"),
+            (
+                "200 OK",
+                &body[..64],
+                Some(body.len()),
+                "Failed to read chunk",
+            ),
+            // 正确的长度和 JPEG 文件头也不保证传输的是完整的图片。
+            ("200 OK", &body[..body.len() - 2], None, "无效的图片文件"),
+            ("200 OK", &b"not an image"[..], None, "无效的图片文件"),
+        ] {
+            let (url, request) = serve_once(status, bytes, len).await;
+            let error = download_image_internal(&url, &path).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:?}");
+            request.await.unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(fs::read(&unrelated).await.unwrap(), b"keep");
         }
-
-        // 清理
-        let _ = fs::remove_dir_all(&temp_dir).await;
+        let (url, request) = serve_once("200 OK", &body, None).await;
+        download_image(&url, &path).await.unwrap();
+        request.await.unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), body);
+        assert_eq!(fs::read(&unrelated).await.unwrap(), b"keep");
     }
 
     #[tokio::test]
-    async fn test_concurrent_download() {
-        // 测试并发下载逻辑（不实际下载）
-        let tasks = [
-            (
-                "https://example.com/1.jpg".to_string(),
-                PathBuf::from("/tmp/1.jpg"),
-            ),
-            (
-                "https://example.com/2.jpg".to_string(),
-                PathBuf::from("/tmp/2.jpg"),
-            ),
-        ];
-
-        // 不实际执行网络请求，仅验证 API 可用性
-        assert_eq!(tasks.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_download_invalid_url() {
-        let unique = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("bw_invalid_{unique}"));
-        fs::create_dir_all(&temp_dir).await.unwrap();
-
-        let save_path = temp_dir.join("invalid.jpg");
-        let invalid_url = "https://invalid-domain-that-does-not-exist-12345.com/image.jpg";
-
-        // 测试无效 URL 的错误处理 - 使用快速超时
-        let result = download_image_fast_timeout(invalid_url, &save_path).await;
-        assert!(result.is_err());
-
-        // 清理
-        let _ = fs::remove_dir_all(&temp_dir).await;
-    }
-
-    #[tokio::test]
-    async fn test_download_to_invalid_directory() {
-        // 测试无效目录的错误处理 - 使用快速超时
-        let invalid_path = PathBuf::from("/nonexistent/directory/that/does/not/exist/test.jpg");
-        let url = "https://invalid-url-test.com/test.jpg";
-
-        let result = download_image_fast_timeout(url, &invalid_path).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_download_single_task() {
-        // 测试单个任务的并发逻辑（不实际下载）
-        let tasks = [(
-            "https://example.com/test.jpg".to_string(),
-            PathBuf::from("/tmp/single_test.jpg"),
-        )];
-
-        // 验证任务列表长度
-        assert_eq!(tasks.len(), 1);
-
-        // 测试并发参数
-        let max_concurrent = 1;
-        assert_eq!(max_concurrent, 1);
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_download_mixed_results() {
-        // 测试多任务的并发逻辑（不实际下载）
-        let tasks = [
-            (
-                "https://example.com/1.jpg".to_string(),
-                PathBuf::from("/tmp/1.jpg"),
-            ),
-            (
-                "https://example.com/2.jpg".to_string(),
-                PathBuf::from("/tmp/2.jpg"),
-            ),
-            (
-                "https://example.com/3.jpg".to_string(),
-                PathBuf::from("/tmp/3.jpg"),
-            ),
-        ];
-
-        // 验证任务列表长度
-        assert_eq!(tasks.len(), 3);
-
-        // 测试并发参数
-        let max_concurrent = 2;
-        assert!(max_concurrent > 0);
-        assert!(max_concurrent < tasks.len());
+    async fn failed_directory_creation_does_not_overwrite_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"keep").await.unwrap();
+        let error = download_image("invalid-url", &file.join("photo.jpg"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("create parent directory"));
+        assert_eq!(fs::read(file).await.unwrap(), b"keep");
     }
 
     #[tokio::test]
@@ -527,28 +430,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_concurrent_download_max_concurrent_parameter() {
-        // 测试不同的并发参数逻辑（不实际下载）
-        let tasks: Vec<(String, PathBuf)> = (0..10)
-            .map(|i| {
-                (
-                    format!("https://example.com/{}.jpg", i),
-                    PathBuf::from(format!("/tmp/test_{}.jpg", i)),
-                )
-            })
-            .collect();
-
-        // 验证任务列表
-        assert_eq!(tasks.len(), 10);
-
-        // 测试不同的并发参数值
-        let max_concurrent_1 = 1;
-        let max_concurrent_5 = 5;
-        let max_concurrent_20 = 20;
-
-        assert_eq!(max_concurrent_1, 1); // 顺序执行
-        assert!(max_concurrent_5 > 1 && max_concurrent_5 < tasks.len()); // 正常并发
-        assert!(max_concurrent_20 > tasks.len()); // 超过任务数
+    async fn concurrent_writes_to_one_image_share_a_lock() {
+        let dir = std::env::temp_dir();
+        let first = download_lock(&dir.join("test.jpg"));
+        let alias = download_lock(&dir.join(".").join("test.jpg"));
+        let other = download_lock(&dir.join("other.jpg"));
+        let held = first.lock().await;
+        assert!(alias.try_lock().is_err());
+        assert!(other.try_lock().is_ok());
+        drop(held);
+        assert!(alias.try_lock().is_ok());
     }
 
     #[tokio::test]

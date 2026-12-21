@@ -2,12 +2,17 @@ mod auto_update;
 mod bing_api;
 mod commands;
 mod download_manager;
+mod image_migration;
 mod index_manager;
 mod models;
+#[cfg(all(debug_assertions, feature = "native-e2e"))]
+mod native_e2e;
 mod notification;
 mod runtime_state;
 mod settings_store;
 mod storage;
+#[cfg(test)]
+mod test_http;
 mod transfer;
 mod tray;
 mod update_cycle;
@@ -33,11 +38,12 @@ struct AppState {
     wallpaper_directory: Arc<Mutex<PathBuf>>,
     last_tray_click: Arc<Mutex<Option<Instant>>>,
     current_wallpaper_path: Arc<Mutex<Option<PathBuf>>>,
+    wallpaper_apply_lock: Mutex<()>,
     last_update_time: Arc<Mutex<Option<DateTime<Local>>>>,
     settings_tx: watch::Sender<AppSettings>,
     settings_rx: watch::Receiver<AppSettings>,
     auto_update_handle: Arc<Mutex<tauri::async_runtime::JoinHandle<()>>>,
-    update_in_progress: Arc<Mutex<bool>>,
+    update_lock: Mutex<()>,
     tray_icon: Arc<Mutex<Option<TrayIcon>>>,
     frontend_ready: Arc<AtomicBool>,
     frontend_reload_attempted: Arc<AtomicBool>,
@@ -55,15 +61,26 @@ struct AppState {
 ///
 /// 委托给 `utils::effective_mkt`，从 AppState 中提取所需参数。
 pub(crate) async fn get_effective_mkt(state: &AppState) -> String {
-    let last_actual = state.last_actual_mkt.lock().await.clone();
-    let settings_mkt = state.settings.lock().await.mkt.clone();
-    utils::effective_mkt(last_actual.as_deref(), &settings_mkt)
+    let settings = state.settings.lock().await;
+    let last_actual = state.last_actual_mkt.lock().await;
+    utils::effective_mkt(last_actual.as_deref(), &settings.mkt)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    let smoke = native_e2e::prepare(context.config()).expect("invalid native E2E environment");
+    #[cfg(not(all(debug_assertions, feature = "native-e2e")))]
+    let smoke = false;
     let default_dir =
         storage::get_default_wallpaper_directory().unwrap_or_else(|_| PathBuf::from("."));
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    let default_dir = if smoke {
+        native_e2e::gallery()
+    } else {
+        default_dir
+    };
 
     // 初始设置
     let initial_settings = AppSettings::default();
@@ -74,25 +91,29 @@ pub fn run() {
         wallpaper_directory: Arc::new(Mutex::new(default_dir)),
         last_tray_click: Arc::new(Mutex::new(None)),
         current_wallpaper_path: Arc::new(Mutex::new(None)),
+        wallpaper_apply_lock: Mutex::new(()),
         last_update_time: Arc::new(Mutex::new(None)),
         settings_tx: tx,
         settings_rx: rx,
         auto_update_handle: Arc::new(Mutex::new(tauri::async_runtime::spawn(async {}))),
-        update_in_progress: Arc::new(Mutex::new(false)),
+        update_lock: Mutex::new(()),
         tray_icon: Arc::new(Mutex::new(None)),
         frontend_ready: Arc::new(AtomicBool::new(false)),
         frontend_reload_attempted: Arc::new(AtomicBool::new(false)),
         last_actual_mkt: Arc::new(Mutex::new(None)),
     };
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    if !smoke {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 当检测到第二个实例启动时，将第一个实例的窗口显示出来
             if let Err(e) = commands::window::show_main_window_with_watchdog(app, "single_instance")
             {
                 warn!(target: "frontend", "通过 single_instance 显示主窗口失败: {}", e);
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_autostart::init(
@@ -121,17 +142,25 @@ pub fn run() {
 
             updater_builder.build()
         })
-        .plugin(
-            tauri_plugin_log::Builder::default()
-                .level(log::LevelFilter::Info)
+        .plugin({
+            let logger = tauri_plugin_log::Builder::default();
+            #[cfg(all(debug_assertions, feature = "native-e2e"))]
+            let logger = if smoke {
+                use tauri_plugin_log::{Target, TargetKind};
+                logger.targets([Target::new(TargetKind::Stdout)])
+            } else {
+                logger
+            };
+            logger.level(log::LevelFilter::Info)
                 .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
                 .max_file_size(10_000_000) // 10MB
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
-                .build(),
-        )
+                .build()
+        })
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::wallpaper::set_desktop_wallpaper,
+            commands::wallpaper::retry_wallpaper_download,
             commands::wallpaper::get_current_wallpaper_path,
             commands::wallpaper::get_local_wallpapers,
             commands::settings::get_settings,
@@ -141,7 +170,7 @@ pub fn run() {
             commands::storage::get_default_wallpaper_directory,
             commands::storage::get_last_update_time,
             commands::storage::get_update_in_progress,
-            commands::storage::ensure_wallpaper_directory_exists,
+            commands::storage::open_wallpaper_directory,
             commands::window::show_main_window,
             commands::window::mark_frontend_ready,
             commands::window::report_frontend_error,
@@ -156,11 +185,12 @@ pub fn run() {
             transfer::import_wallpapers,
             transfer::export_wallpapers,
         ])
-        .setup(|app| {
-            #[cfg(target_os = "macos")]
-            notification::initialize_notification_center();
-
-            wallpaper_manager::initialize_observer();
+        .setup(move |app| {
+            if !smoke {
+                #[cfg(target_os = "macos")]
+                notification::initialize_notification_center();
+                wallpaper_manager::initialize_observer(app.handle());
+            }
 
             // macOS: Info.plist 的 LSUIElement=true 不足以在所有场景下阻止
             // Dock 运行状态点出现，运行时补充设置 Accessory 模式作为双重保障。
@@ -181,6 +211,10 @@ pub fn run() {
                 warn!(target: "settings", "从 store 加载设置失败: {}，使用默认设置", e);
                 AppSettings::default()
             });
+            #[cfg(all(debug_assertions, feature = "native-e2e"))]
+            if smoke {
+                native_e2e::validate_settings(&loaded_settings)?;
+            }
 
             // 更新 AppState 中的设置
             let state = app.state::<AppState>();
@@ -207,6 +241,12 @@ pub fn run() {
             });
 
             info!(target: "settings", "成功加载持久化设置");
+            #[cfg(all(debug_assertions, feature = "native-e2e"))]
+            if smoke {
+                tray::setup_tray(app.handle())?;
+                native_e2e::start(app.handle().clone());
+                return Ok(());
+            }
 
             // 从操作系统读取真实的自启动状态，并更新应用设置
             // 这样即使用户手动在系统设置中修改了自启动状态，应用也能获取到准确的值
@@ -366,6 +406,6 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

@@ -1,4 +1,4 @@
-use crate::{AppState, index_manager, models::WallpaperIndex, storage};
+use crate::{AppState, models::WallpaperIndex, storage};
 use chrono::Local;
 use serde::Serialize;
 
@@ -10,18 +10,17 @@ pub(crate) struct WallpaperDataStats {
 }
 
 fn build_wallpaper_data_stats(index: &WallpaperIndex) -> WallpaperDataStats {
-    let wallpapers = index.get_all_wallpapers_unique();
-    let latest_end_date = wallpapers
-        .first()
-        .map(|wallpaper| wallpaper.end_date.clone());
-    let earliest_end_date = wallpapers
-        .last()
-        .map(|wallpaper| wallpaper.end_date.clone());
-
+    // 同一天可有多张不同的市场壁纸；共用图片和对应的竖屏版本只计一次。
+    let mut images = std::collections::BTreeSet::new();
+    for (market, entries) in &index.mkt {
+        for (date, item) in entries {
+            images.insert((date, index.image_name(item, market, false)));
+        }
+    }
     WallpaperDataStats {
-        count: wallpapers.len(),
-        earliest_end_date,
-        latest_end_date,
+        count: images.len(),
+        earliest_end_date: images.first().map(|(date, _)| (*date).clone()),
+        latest_end_date: images.last().map(|(date, _)| (*date).clone()),
     }
 }
 
@@ -51,13 +50,13 @@ pub(crate) async fn get_last_update_time(
         dir.clone()
     };
 
-    let index_manager = index_manager::IndexManager::new(wallpaper_dir.clone());
-    match index_manager.load_index().await {
-        Ok(index) => {
+    match storage::get_index_snapshot(&wallpaper_dir).await {
+        Ok(index) if index.mkt.is_empty() => Ok(None),
+        Ok(index) if index.mkt.values().any(|entries| !entries.is_empty()) => {
             let local_time = index.last_updated.with_timezone(&Local);
             Ok(Some(local_time.format("%Y-%m-%d %H:%M:%S").to_string()))
         }
-        Err(_) => Ok(None),
+        Ok(_) | Err(_) => Ok(None),
     }
 }
 
@@ -65,22 +64,29 @@ pub(crate) async fn get_last_update_time(
 pub(crate) async fn get_update_in_progress(
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
-    let flag = state.update_in_progress.lock().await;
-    Ok(*flag)
+    Ok(state.update_lock.try_lock().is_err())
 }
 
-/// 确保壁纸目录存在
+/// 只打开后端当前配置的壁纸目录，支持系统图片目录之外的用户选择。
 #[tauri::command]
-pub(crate) async fn ensure_wallpaper_directory_exists(
+pub(crate) async fn open_wallpaper_directory(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let wallpaper_dir = {
-        let dir = state.wallpaper_directory.lock().await;
-        dir.clone()
-    };
+    use tauri_plugin_opener::OpenerExt;
 
-    storage::ensure_wallpaper_directory(&wallpaper_dir)
+    let dir = state.wallpaper_directory.lock().await.clone();
+    if !dir.is_absolute() {
+        return Err("壁纸目录必须是绝对路径".into());
+    }
+    storage::ensure_wallpaper_directory(&dir)
         .await
+        .map_err(|e| e.to_string())?;
+    if !dir.is_dir() {
+        return Err("壁纸路径不是目录".into());
+    }
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 
@@ -126,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_wallpaper_data_stats_dedupes_by_end_date() {
+    fn same_date_counts_distinct_images_but_not_shared_references() {
         let mut index = WallpaperIndex::new();
         index.upsert_wallpapers_for_mkt(
             "zh-CN",
@@ -143,6 +149,10 @@ mod tests {
             ],
         );
 
+        assert_eq!(build_wallpaper_data_stats(&index).count, 4);
+        let name = index.image_name(&index.mkt["en-US"]["20240103"], "en-US", false);
+        let target = index.image_name(&index.mkt["zh-CN"]["20240103"], "zh-CN", false);
+        index.shared_images.insert(name, target);
         let stats = build_wallpaper_data_stats(&index);
 
         assert_eq!(stats.count, 3);

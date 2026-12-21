@@ -3,22 +3,23 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "windows")]
 use log::{info, warn};
 #[cfg(target_os = "macos")]
 use log::{info, warn};
 #[cfg(target_os = "macos")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 #[cfg(target_os = "macos")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
 use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
 #[cfg(target_os = "macos")]
-use objc2::{ClassType, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSScreen, NSWorkspace};
 #[cfg(target_os = "macos")]
@@ -37,22 +38,49 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW,
 };
 
-/// 壁纸状态：记录期望壁纸和各显示器实际壁纸
+/// 仅在系统确认设置成功后更新，切换 Space 时使用最后一次成功的壁纸。
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Default)]
-struct WallpaperState {
-    /// 期望设置的壁纸路径
-    expected: Option<PathBuf>,
-    /// 各显示器实际成功设置的壁纸路径 (screen_index -> path)
-    actual_per_screen: HashMap<usize, PathBuf>,
-    /// 跳过的重复设置次数（性能统计）
-    skipped_count: u64,
+static EXPECTED_WALLPAPER: Mutex<Option<ExpectedWallpaper>> = Mutex::new(None);
+
+/// 两个方向可能分别复用不同市场的文件名，不能从横图路径猜测竖图。
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct ExpectedWallpaper {
+    landscape: PathBuf,
+    portrait: Option<PathBuf>,
 }
 
-// 全局静态变量，用于存储壁纸状态
 #[cfg(target_os = "macos")]
-static WALLPAPER_STATE: LazyLock<Arc<Mutex<WallpaperState>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(WallpaperState::default())));
+impl ExpectedWallpaper {
+    fn remap(&mut self, replacements: &[(PathBuf, PathBuf)]) {
+        for path in std::iter::once(&mut self.landscape).chain(&mut self.portrait) {
+            if let Some(new) = replacement_path(path, replacements) {
+                *path = new.to_owned();
+            }
+        }
+    }
+}
+
+/// 即使调度器异常，也不允许在后台线程执行 AppKit 操作。
+#[cfg(target_os = "macos")]
+fn with_appkit<T>(task: impl FnOnce(MainThreadMarker) -> Result<T>) -> Result<T> {
+    let mtm =
+        MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("AppKit 操作未在主线程执行"))?;
+    task(mtm)
+}
+
+/// 在 AppKit 主线程内创建标记，跨线程只传递 Rust 数据和系统调用结果。
+#[cfg(target_os = "macos")]
+async fn on_main_thread<T: Send + 'static>(
+    app: &AppHandle,
+    task: impl FnOnce(MainThreadMarker) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(with_appkit(task));
+    })?;
+    rx.await?
+}
 
 /// 记录"竖屏壁纸缺失，已 fallback 到横屏壁纸"的提示去重状态：
 /// 每次切换横屏壁纸时清空已通知集合，同一张壁纸下每个屏幕索引最多通知一次。
@@ -88,18 +116,24 @@ fn get_current_wallpaper_windows() -> Result<String> {
     let len = buffer
         .iter()
         .position(|&ch| ch == 0)
-        .unwrap_or(buffer.len());
-    Ok(String::from_utf16_lossy(&buffer[..len]))
+        .context("Windows 返回了截断的桌面壁纸路径")?;
+    Ok(String::from_utf16(&buffer[..len])?)
 }
 
 /// 获取系统当前桌面壁纸路径。
 ///
 /// Windows 返回当前桌面壁纸文件；macOS 返回第一个显示器的当前桌面图片。
 /// 如果系统没有返回可用文件路径，则返回 `None`。
-pub fn get_current_wallpaper_path() -> Result<Option<PathBuf>> {
+pub async fn get_current_wallpaper_path(app: &AppHandle) -> Result<Option<PathBuf>> {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(app.config()) {
+        return Ok(None);
+    }
     #[cfg(windows)]
     {
-        let current_wallpaper = get_current_wallpaper_windows()?;
+        let _ = app;
+        let current_wallpaper =
+            tokio::task::spawn_blocking(get_current_wallpaper_windows).await??;
         if current_wallpaper.trim().is_empty() {
             return Ok(None);
         }
@@ -114,7 +148,13 @@ pub fn get_current_wallpaper_path() -> Result<Option<PathBuf>> {
 
     #[cfg(target_os = "macos")]
     {
-        Ok(get_desktop_image_url_for_screen(0).filter(|path| path.exists()))
+        on_main_thread(app, |mtm| {
+            Ok(NSScreen::screens(mtm)
+                .firstObject()
+                .and_then(|screen| desktop_image_path(&screen))
+                .filter(|path| path.exists()))
+        })
+        .await
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -153,7 +193,11 @@ fn set_wallpaper_windows(image_path: &Path) -> Result<()> {
     info!(target: "wallpaper", "设置 Windows 壁纸为 {:?} (current: {:?})",
         image_path, current_wallpaper
     );
+    write_windows_wallpaper(image_path)
+}
 
+#[cfg(windows)]
+fn write_windows_wallpaper(image_path: &Path) -> Result<()> {
     let wide_path = image_path
         .as_os_str()
         .encode_wide()
@@ -176,56 +220,233 @@ fn set_wallpaper_windows(image_path: &Path) -> Result<()> {
     }
 }
 
-/// 获取指定显示器的当前壁纸路径
+/// 常规自动应用可跳过内容相同的硬链接。清理旧名时必须单独按路径名确认。
 #[cfg(target_os = "macos")]
-fn get_desktop_image_url_for_screen(screen_index: usize) -> Option<PathBuf> {
-    unsafe {
-        let mtm = MainThreadMarker::new_unchecked();
-        let workspace = NSWorkspace::sharedWorkspace();
-        let screens = NSScreen::screens(mtm);
+fn is_current_image(current: Option<&Path>, target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(current) = current else {
+        return false;
+    };
+    if current == target {
+        return true;
+    }
+    match (current.metadata(), target.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
 
-        if screen_index >= screens.len() {
-            return None;
-        }
+/// 读取并规范化当前屏幕的桌面图片路径。
+#[cfg(target_os = "macos")]
+fn desktop_image_path(screen: &NSScreen) -> Option<PathBuf> {
+    let url = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(screen)?;
+    let path = PathBuf::from(url.path()?.to_string());
+    Some(path.canonicalize().unwrap_or(path))
+}
 
-        let screen = screens.objectAtIndex(screen_index);
-
-        // 调用 desktopImageURLForScreen: 方法（需要转换为 &AnyObject）
-        let screen_obj: &AnyObject = &screen;
-        let url: Option<Retained<NSURL>> =
-            msg_send![&workspace, desktopImageURLForScreen: screen_obj];
-
-        url.and_then(|nsurl| {
-            let path_str = nsurl.path()?.to_string();
-            // 规范化路径：使用 canonicalize 或至少展开符号链接
-            let path = PathBuf::from(path_str);
-            match path.canonicalize() {
-                Ok(canonical) => Some(canonical),
-                Err(_) => Some(path), // 如果规范化失败，返回原始路径
-            }
+/// 清理旧文件前必须能读取所有活动显示器，不能用历史缓存推断系统正在使用的路径。
+async fn active_wallpaper_paths(app: &AppHandle) -> Result<Vec<PathBuf>> {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(app.config()) {
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        on_main_thread(app, |mtm| {
+            let screens = NSScreen::screens(mtm);
+            anyhow::ensure!(!screens.is_empty(), "无法获取活动显示器");
+            (0..screens.len())
+                .map(|i| {
+                    let path = desktop_image_path(&screens.objectAtIndex(i))
+                        .ok_or_else(|| anyhow::anyhow!("无法读取屏幕 {i} 的壁纸路径"))?;
+                    Ok(path.canonicalize()?)
+                })
+                .collect()
         })
+        .await
+    }
+    #[cfg(windows)]
+    {
+        let path = get_current_wallpaper_path(app)
+            .await?
+            .context("无法读取 Windows 桌面壁纸路径")?;
+        Ok(vec![path.canonicalize()?])
     }
 }
 
-/// 获取所有显示器的当前壁纸路径
+/// 比较实际路径名。硬链接的 inode 相同也必须切换，否则删除旧名后桌面引用会失效。
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        a == b
+    }
+}
+
+fn replacement_path<'a>(path: &Path, pairs: &'a [(PathBuf, PathBuf)]) -> Option<&'a Path> {
+    pairs
+        .iter()
+        .find(|(old, _)| same_path(old, path))
+        .map(|(_, new)| new.as_path())
+}
+
+fn paths_match(actual: &[PathBuf], expected: &[PathBuf]) -> bool {
+    !actual.is_empty()
+        && actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(a, b)| same_path(a, b))
+}
+
+/// 只更新仍显示旧文件的屏幕，保留原显示选项，不把其他屏幕改成同一张图。
 #[cfg(target_os = "macos")]
-fn get_all_desktop_images() -> HashMap<usize, PathBuf> {
-    unsafe {
-        let mtm = MainThreadMarker::new_unchecked();
+async fn switch_active_paths(
+    app: &AppHandle,
+    before: Vec<PathBuf>,
+    targets: Vec<PathBuf>,
+) -> Result<()> {
+    on_main_thread(app, move |mtm| {
         let screens = NSScreen::screens(mtm);
-        let screen_count = screens.len();
-
-        let mut result = HashMap::new();
-        for i in 0..screen_count {
-            if let Some(path) = get_desktop_image_url_for_screen(i) {
-                result.insert(i, path);
+        anyhow::ensure!(screens.len() == before.len(), "切换壁纸期间显示器数量改变");
+        let workspace = NSWorkspace::sharedWorkspace();
+        for (index, (old, new)) in before.iter().zip(&targets).enumerate() {
+            if same_path(old, new) {
+                continue;
             }
+            let screen = screens.objectAtIndex(index);
+            anyhow::ensure!(
+                desktop_image_path(&screen)
+                    .as_ref()
+                    .is_some_and(|p| same_path(p, old)),
+                "屏幕 {index} 的壁纸已改变"
+            );
+            let path = new
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("无效的目标文件名"))?;
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            let options = workspace
+                .desktopImageOptionsForScreen(&screen)
+                .unwrap_or_default();
+            // SAFETY: 在主线程上使用当前屏幕及其原始 AppKit 选项。
+            unsafe {
+                workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options)
+            }
+            .map_err(|e| anyhow::anyhow!("屏幕 {index}: {}", e.localizedDescription()))?;
         }
-        result
-    }
+        Ok(())
+    })
+    .await
 }
 
-// 声明 WallpaperObserver 类，用于监听 Space 切换通知
+#[cfg(windows)]
+async fn switch_active_paths(
+    app: &AppHandle,
+    before: Vec<PathBuf>,
+    targets: Vec<PathBuf>,
+) -> Result<()> {
+    anyhow::ensure!(
+        paths_match(&active_wallpaper_paths(app).await?, &before),
+        "Windows 桌面壁纸已改变"
+    );
+    tokio::task::spawn_blocking(move || write_windows_wallpaper(&targets[0])).await?
+}
+
+/// 将系统使用的旧名切换为等价的新文件，返回清理必须避开的路径。
+/// 调用者在整个迁移和清理期间持有 wallpaper_apply_lock。读取或切换失败时应跳过清理。
+pub(crate) async fn migrate_wallpaper_paths(
+    app: &AppHandle,
+    directory: &Path,
+    replacements: &[(PathBuf, PathBuf)],
+) -> Result<Vec<PathBuf>> {
+    if replacements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let directory = directory.canonicalize()?;
+    let before = active_wallpaper_paths(app).await?;
+    #[cfg(target_os = "macos")]
+    let expected = EXPECTED_WALLPAPER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("无法读取 Space 壁纸状态"))?
+        .iter()
+        .flat_map(|wp| std::iter::once(&wp.landscape).chain(&wp.portrait))
+        .cloned()
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let expected = Vec::<PathBuf>::new();
+    let candidates: Vec<_> = replacements
+        .iter()
+        .filter(|(old, new)| {
+            old.parent() == Some(directory.as_path())
+                && new.parent() == Some(directory.as_path())
+                && before.iter().chain(&expected).any(|p| same_path(old, p))
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Ok(before);
+    }
+    // 仅复查正在使用的候选图片，文件内容比较不得阻塞 AppKit。
+    let checked = tokio::task::spawn_blocking(move || -> Result<_> {
+        for (old, new) in &candidates {
+            anyhow::ensure!(
+                crate::storage::identical_images(old, new)?,
+                "壁纸迁移期间图片内容发生变化"
+            );
+        }
+        Ok(candidates)
+    })
+    .await??;
+    let actual = switch_and_verify_paths(
+        before,
+        &checked,
+        |paths, targets| switch_active_paths(app, paths, targets),
+        || active_wallpaper_paths(app),
+    )
+    .await?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut expected = EXPECTED_WALLPAPER
+            .lock()
+            .map_err(|_| anyhow::anyhow!("无法更新 Space 壁纸状态"))?;
+        if let Some(paths) = expected.as_mut() {
+            paths.remap(&checked);
+        }
+    }
+    Ok(actual)
+}
+
+async fn switch_and_verify_paths<S, R>(
+    before: Vec<PathBuf>,
+    checked: &[(PathBuf, PathBuf)],
+    switch: impl FnOnce(Vec<PathBuf>, Vec<PathBuf>) -> S,
+    mut read: impl FnMut() -> R,
+) -> Result<Vec<PathBuf>>
+where
+    S: Future<Output = Result<()>> + Send,
+    R: Future<Output = Result<Vec<PathBuf>>> + Send,
+{
+    anyhow::ensure!(!before.is_empty(), "无法获取活动显示器");
+    let targets: Vec<_> = before
+        .iter()
+        .map(|path| replacement_path(path, checked).unwrap_or(path).to_owned())
+        .collect();
+    if !paths_match(&before, &targets) {
+        switch(before, targets.clone()).await?;
+    }
+    // AppKit 设置成功后可能短暂返回旧 URL。等待时让出主线程，未确认前绝不删除旧名。
+    for delay in [0, 80, 160, 320, 640] {
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let actual = read().await?;
+        if paths_match(&actual, &targets) {
+            return Ok(actual);
+        }
+    }
+    anyhow::bail!("系统尚未确认新壁纸路径，保留旧文件")
+}
+
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSObject;
 
@@ -233,341 +454,155 @@ use objc2_foundation::NSObject;
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "WallpaperObserver"]
+    #[ivars = AppHandle]
     struct WallpaperObserver;
 
     impl WallpaperObserver {
         #[unsafe(method(onSpaceChanged:))]
         fn on_space_changed(&self, _notification: &AnyObject) {
-
-            // 智能对比：只有不一致时才重新设置
-            if let Ok(state) = WALLPAPER_STATE.lock()
-                && let Some(expected) = &state.expected
-            {
-                let actual = get_all_desktop_images();
-                let screen_orientations = get_screen_orientations();
-
-                // 计算实际可用的竖屏壁纸路径（不存在则视为 None，由 fallback 走横屏）
-                let portrait_path = derive_portrait_path(expected).filter(|p| p.exists());
-
-                // 检查是否所有显示器的壁纸都与期望一致（考虑屏幕方向 + 竖屏 fallback）
-                let all_match = screen_orientations.iter().all(|screen| {
-                    let expected_path = expected_path_for_screen(
-                        screen,
-                        expected.as_path(),
-                        portrait_path.as_deref(),
-                    );
-                    actual.get(&screen.screen_index)
-                        .map(|actual_path| actual_path.as_path() == expected_path)
-                        .unwrap_or(false)
-                });
-
-                if all_match {
-                    // 壁纸一致，跳过设置
-                    drop(state);
-                    if let Ok(mut state) = WALLPAPER_STATE.lock() {
-                        state.skipped_count += 1;
-                        if state.skipped_count % 10 == 0 {
-                            info!(target: "wallpaper", "已跳过 {} 次不必要的壁纸设置", state.skipped_count);
-                        }
-                    }
-                    return;
+            // 通知可能来自其他线程。到主线程执行时再读取最新壁纸，避免覆盖用户的新选择。
+            if let Err(e) = self.ivars().run_on_main_thread(|| {
+                let expected = EXPECTED_WALLPAPER.lock().ok().and_then(|p| p.clone());
+                if let Some(paths) = expected
+                    && let Err(e) = with_appkit(|mtm| set_wallpaper_macos(mtm, &paths.landscape, paths.portrait.as_deref()))
+                {
+                    warn!(target: "wallpaper", "切换 Space 后恢复壁纸失败: {e}");
                 }
-
-                // 壁纸不一致，需要重新设置
-                let path = expected.clone();
-                drop(state);
-                let _ = set_wallpaper_for_all_screens_by_orientation(&path, portrait_path.as_deref(), &screen_orientations);
+            }) {
+                warn!(target: "wallpaper", "无法调度 Space 切换回调: {e}");
             }
         }
     }
 );
 
-/// 初始化 macOS 通知观察者
-/// 必须在应用启动时调用一次
-///
-/// 监听 NSWorkspaceActiveSpaceDidChangeNotification 通知
-/// 当用户切换 Space 或退出全屏时自动重新应用壁纸
+/// 在启动时注册一次 Space 切换通知。
 #[cfg(target_os = "macos")]
-pub fn initialize_observer() {
+pub fn initialize_observer(app: &AppHandle) {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let observer = WallpaperObserver::alloc().set_ivars(app.clone());
+    // SAFETY: NSObject 的 init 返回已初始化的自身实例。
+    let observer: Retained<WallpaperObserver> = unsafe { msg_send![super(observer), init] };
+    let name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+    // SAFETY: 观察者实现了单参数 onSpaceChanged: 方法，且在进程生命周期内有效。
     unsafe {
-        setup_workspace_observer();
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn initialize_observer() {
-    // Windows 不需要初始化
-}
-
-/// 设置 Workspace 观察者
-#[cfg(target_os = "macos")]
-unsafe fn setup_workspace_observer() {
-    // 获取 NSWorkspace 和通知中心
-    let workspace = NSWorkspace::sharedWorkspace();
-    let notification_center = workspace.notificationCenter();
-
-    // 创建观察者实例
-    let observer: Retained<WallpaperObserver> = msg_send![WallpaperObserver::class(), new];
-
-    // 注册 Space 切换通知
-    // NSWorkspaceActiveSpaceDidChangeNotification 是 macOS 系统通知名称
-    let notification_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
-
-    // 将观察者转换为 AnyObject 引用进行注册
-    let observer_ref: &AnyObject = &observer;
-
-    // Rust 2024: unsafe 函数内的 unsafe 操作需要显式 unsafe 块
-    unsafe {
-        notification_center.addObserver_selector_name_object(
-            observer_ref,
+        center.addObserver_selector_name_object(
+            &observer,
             sel!(onSpaceChanged:),
-            Some(&notification_name),
+            Some(&name),
             None,
         );
     }
-
-    // 使用 std::mem::forget 防止观察者被释放
-    // 这样观察者会一直存活，直到程序退出
     std::mem::forget(observer);
 }
 
-/// 设置桌面壁纸(跨平台)
-///
-/// # Arguments
-/// * `image_path` - 壁纸图片的路径（横屏版本）
-/// * `portrait_image_path` - 竖屏壁纸图片的路径（可选）
-pub fn set_wallpaper(image_path: &Path, portrait_image_path: Option<&Path>) -> Result<()> {
-    if !image_path.exists() {
-        anyhow::bail!("Wallpaper image does not exist: {:?}", image_path);
-    }
+/// Windows 不需要监听 macOS Space 切换通知。
+#[cfg(target_os = "windows")]
+pub fn initialize_observer(_app: &AppHandle) {}
 
-    // portrait_image_path 仅在 macOS 上使用（Windows 暂不支持竖屏壁纸）
-    #[cfg(target_os = "windows")]
-    let _ = portrait_image_path;
-
-    // macOS 使用 NSWorkspace API 来处理多显示器和全屏场景
-    #[cfg(target_os = "macos")]
-    {
-        set_wallpaper_macos(image_path, portrait_image_path)
-    }
-
-    // Windows 平台实现
-    #[cfg(windows)]
-    {
-        set_wallpaper_windows(image_path)
-    }
-}
-
-/// macOS 专用壁纸设置函数
-///
-/// 使用 NSWorkspace API 来设置壁纸，可以正确处理全屏应用场景
-/// 遍历所有屏幕并根据屏幕方向为每个屏幕设置对应的壁纸，并验证设置结果
-#[cfg(target_os = "macos")]
-fn set_wallpaper_macos(image_path: &Path, portrait_image_path: Option<&Path>) -> Result<()> {
-    // 获取屏幕方向信息
-    let screen_orientations = get_screen_orientations();
-
-    // 规范化目标路径以进行准确比较
-    let target_path = match image_path.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(_) => image_path.to_path_buf(),
-    };
-
-    let target_portrait_path = portrait_image_path.and_then(|p| p.canonicalize().ok());
-
-    // 先检查当前所有显示器的壁纸是否已经是目标壁纸
-    let current_wallpapers = get_all_desktop_images();
-
-    // 检查是否所有屏幕的壁纸都已正确设置
-    // 注意：当无竖屏壁纸时，竖屏屏幕的期望 = 横屏壁纸（fallback 行为），
-    // 这样能将"竖屏 fallback 成功"识别为成功，不再误报失败。
-    let all_match = !current_wallpapers.is_empty()
-        && screen_orientations.iter().all(|screen| {
-            let expected = expected_path_for_screen(
-                screen,
-                target_path.as_path(),
-                target_portrait_path.as_deref(),
-            );
-            current_wallpapers
-                .get(&screen.screen_index)
-                .map(|actual| actual.as_path() == expected)
-                .unwrap_or(false)
-        });
-
-    if all_match {
-        info!(target: "wallpaper", "所有显示器壁纸已正确设置，跳过设置");
-
-        // 更新状态但不重新设置
-        if let Ok(mut state) = WALLPAPER_STATE.lock() {
-            state.expected = Some(target_path.clone());
-            state.actual_per_screen = current_wallpapers;
-            state.skipped_count += 1;
-            if state.skipped_count % 10 == 0 {
-                info!(target: "wallpaper", "已跳过 {} 次不必要的壁纸设置", state.skipped_count);
-            }
-        }
-        return Ok(());
-    }
-
-    // 保存期望壁纸路径到全局变量
-    if let Ok(mut state) = WALLPAPER_STATE.lock() {
-        state.expected = Some(target_path.clone());
-    }
-
-    // 根据屏幕方向设置壁纸
-    set_wallpaper_for_all_screens_by_orientation(
-        image_path,
-        portrait_image_path,
-        &screen_orientations,
-    )?;
-
-    // 验证设置结果：读取各显示器实际壁纸并记录
-    let actual = get_all_desktop_images();
-
-    if let Ok(mut state) = WALLPAPER_STATE.lock() {
-        state.actual_per_screen = actual.clone();
-
-        // 检查是否所有显示器都设置成功
-        // 注意：当无竖屏壁纸时，竖屏屏幕的期望 = 横屏壁纸（fallback 行为）。
-        let all_success = screen_orientations.iter().all(|screen| {
-            let expected = expected_path_for_screen(
-                screen,
-                target_path.as_path(),
-                target_portrait_path.as_deref(),
-            );
-            actual
-                .get(&screen.screen_index)
-                .map(|actual_path| actual_path.as_path() == expected)
-                .unwrap_or(false)
-        });
-
-        if all_success {
-            info!(target: "wallpaper", "壁纸设置成功并已验证: 横屏={:?}, 竖屏={:?} (共 {} 个显示器)",
-                  target_path, target_portrait_path, actual.len());
-        } else {
-            warn!(target: "wallpaper", "部分显示器壁纸设置可能失败: 期望横屏={:?}, 期望竖屏={:?}, 实际={:?}",
-                  target_path, target_portrait_path, actual);
-        }
-    }
-
+/// 在系统设置成功后才发布新路径。查询命令使用同一把锁，避免旧值覆盖新结果。
+async fn apply_and_publish(
+    cache: &tokio::sync::Mutex<Option<PathBuf>>,
+    path: &Path,
+    apply: impl Future<Output = Result<()>>,
+    publish: impl FnOnce(&Path),
+) -> Result<()> {
+    let mut current = cache.lock().await;
+    apply.await?;
+    *current = Some(path.to_path_buf());
+    publish(path);
     Ok(())
 }
 
-/// 根据屏幕方向为所有屏幕设置壁纸
-#[cfg(target_os = "macos")]
-fn set_wallpaper_for_all_screens_by_orientation(
-    landscape_path: &Path,
-    portrait_path: Option<&Path>,
-    screen_orientations: &[ScreenOrientation],
+/// 等待系统应用壁纸，成功后同步当前壁纸和前端事件。
+pub(crate) async fn set_wallpaper(
+    app: &AppHandle,
+    state: &crate::AppState,
+    image_path: &Path,
+    portrait_image_path: Option<&Path>,
 ) -> Result<()> {
-    // 重置 / 维护"竖屏 fallback 提示"去重状态：
-    // 同一张横屏壁纸下，每个屏幕索引最多打一次 INFO（避免 observer 频繁触发刷屏）。
-    if let Ok(mut state) = PORTRAIT_FALLBACK_NOTICE.lock() {
-        let need_reset = state
-            .landscape
-            .as_deref()
-            .map(|p| p != landscape_path)
-            .unwrap_or(true);
-        if need_reset {
-            state.landscape = Some(landscape_path.to_path_buf());
-            state.notified_screens.clear();
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    anyhow::ensure!(
+        !crate::native_e2e::enabled(app.config()),
+        "native E2E cannot change the desktop"
+    );
+    if !image_path.is_file() {
+        anyhow::bail!("Wallpaper image does not exist: {:?}", image_path);
+    }
+    let path = image_path.to_path_buf();
+    #[cfg(target_os = "macos")]
+    let apply = {
+        let portrait = portrait_image_path.map(Path::to_path_buf);
+        on_main_thread(app, move |mtm| {
+            set_wallpaper_macos(mtm, &path, portrait.as_deref())
+        })
+    };
+    #[cfg(windows)]
+    let apply = async move {
+        let _ = portrait_image_path;
+        tokio::task::spawn_blocking(move || set_wallpaper_windows(&path)).await?
+    };
+    apply_and_publish(&state.current_wallpaper_path, image_path, apply, |path| {
+        if let Err(e) = app.emit("current-wallpaper-changed", path.to_string_lossy()) {
+            warn!(target: "wallpaper", "通知前端当前壁纸变更失败: {e}");
         }
+    })
+    .await
+}
+
+/// 对同一批 NSScreen 实例读取方向并应用，避免多次枚举时屏幕索引发生变化。
+#[cfg(target_os = "macos")]
+fn set_wallpaper_macos(
+    mtm: MainThreadMarker,
+    image_path: &Path,
+    portrait_path: Option<&Path>,
+) -> Result<()> {
+    let screens = NSScreen::screens(mtm);
+    anyhow::ensure!(!screens.is_empty(), "No screens found");
+    let landscape = image_path.canonicalize()?;
+    let portrait = portrait_path.and_then(|path| path.canonicalize().ok());
+    if let Ok(mut state) = PORTRAIT_FALLBACK_NOTICE.lock()
+        && state.landscape.as_deref() != Some(landscape.as_path())
+    {
+        state.landscape = Some(landscape.clone());
+        state.notified_screens.clear();
     }
 
-    // 获取共享的 NSWorkspace 实例和主线程标记
-    // SAFETY: Tauri 在主线程上调用此函数，所有 Objective-C API 调用都是安全的
-    unsafe {
-        let mtm = MainThreadMarker::new_unchecked();
-        let workspace = NSWorkspace::sharedWorkspace();
-
-        // 获取所有屏幕
-        let screens = NSScreen::screens(mtm);
-        let screen_count = screens.len();
-
-        if screen_count == 0 {
-            return Err(anyhow::anyhow!("No screens found"));
+    let workspace = NSWorkspace::sharedWorkspace();
+    let options = NSDictionary::new();
+    let mut errors = Vec::new();
+    for index in 0..screens.len() {
+        let screen = screens.objectAtIndex(index);
+        let orientation = screen_orientation(&screen, index);
+        let target = expected_path_for_screen(&orientation, &landscape, portrait.as_deref());
+        if is_current_image(desktop_image_path(&screen).as_deref(), target) {
+            continue;
         }
-
-        // 为每个屏幕设置壁纸
-        let mut errors = Vec::new();
-        let mut _success_count = 0;
-
-        for i in 0..screen_count {
-            let screen = screens.objectAtIndex(i);
-
-            // 根据屏幕方向选择对应的壁纸文件
-            let wallpaper_path = screen_orientations
-                .iter()
-                .find(|s| s.screen_index == i)
-                .map(|s| {
-                    if s.is_portrait {
-                        if let Some(portrait) = portrait_path {
-                            portrait.to_path_buf()
-                        } else {
-                            if should_emit_portrait_fallback_notice(i) {
-                                info!(
-                                    target: "wallpaper",
-                                    "屏幕 {} 是竖屏，但竖屏壁纸不存在，将使用横屏壁纸",
-                                    i
-                                );
-                            }
-                            landscape_path.to_path_buf()
-                        }
-                    } else {
-                        landscape_path.to_path_buf()
-                    }
-                })
-                .unwrap_or_else(|| {
-                    warn!(
-                        target: "wallpaper",
-                        "找不到屏幕 {} 的方向信息，使用横屏壁纸",
-                        i
-                    );
-                    landscape_path.to_path_buf()
-                }); // 如果找不到屏幕信息，默认使用横屏壁纸
-
-            let path_str = wallpaper_path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("Invalid path encoding"))?;
-
-            // 创建 NSURL
-            let ns_path = NSString::from_str(path_str);
-            let url = NSURL::fileURLWithPath(&ns_path);
-
-            // 创建空的 options dictionary
-            let options = NSDictionary::new();
-
-            // 设置壁纸
-            match workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) {
-                Ok(_) => {
-                    _success_count += 1;
-                    info!(
-                        target: "wallpaper",
-                        "屏幕 {} ({}) 壁纸设置成功: {:?}",
-                        i,
-                        if screen_orientations.iter().any(|s| s.screen_index == i && s.is_portrait) {
-                            "竖屏"
-                        } else {
-                            "横屏"
-                        },
-                        wallpaper_path
-                    );
-                }
-                Err(error) => {
-                    let error_str = error.localizedDescription().to_string();
-                    errors.push(format!("Screen {}: {}", i, error_str));
-                }
-            }
+        if orientation.is_portrait
+            && portrait.is_none()
+            && should_emit_portrait_fallback_notice(index)
+        {
+            info!(target: "wallpaper", "屏幕 {index} 是竖屏，但竖屏壁纸不存在，将使用横屏壁纸");
         }
-
-        if !errors.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Failed to set wallpaper for some screens: {}",
-                errors.join("; ")
-            ));
+        let path_str = target
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid path encoding"))?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+        // AppKit 成功返回后，desktopImageURL 仍可能短暂返回旧值。以设置 API
+        // 的 Result 为准，切换 Space 时会重新读取系统路径。
+        // SAFETY: 在主线程使用有效 NSScreen，空选项字典不包含任何类型不匹配的值。
+        if let Err(error) =
+            unsafe { workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) }
+        {
+            errors.push(format!("屏幕 {index}: {}", error.localizedDescription()));
         }
     }
-
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("；"));
+    if let Ok(mut expected) = EXPECTED_WALLPAPER.lock() {
+        *expected = Some(ExpectedWallpaper {
+            landscape,
+            portrait,
+        });
+    }
     Ok(())
 }
 
@@ -584,40 +619,33 @@ pub struct ScreenOrientation {
     pub height: f64,
 }
 
-/// 获取所有屏幕的方向信息
 #[cfg(target_os = "macos")]
-pub fn get_screen_orientations() -> Vec<ScreenOrientation> {
-    unsafe {
-        let mtm = MainThreadMarker::new_unchecked();
-        let screens = NSScreen::screens(mtm);
-        let screen_count = screens.len();
-
-        let mut result = Vec::new();
-        for i in 0..screen_count {
-            let screen = screens.objectAtIndex(i);
-            let frame = screen.frame();
-
-            // NSRect 包含 origin (x, y) 和 size (width, height)
-            // 我们需要使用 size 来获取宽度和高度
-            let width = frame.size.width;
-            let height = frame.size.height;
-
-            result.push(ScreenOrientation {
-                screen_index: i,
-                is_portrait: height > width,
-                width,
-                height,
-            });
-        }
-        result
+fn screen_orientation(screen: &NSScreen, screen_index: usize) -> ScreenOrientation {
+    let size = screen.frame().size;
+    ScreenOrientation {
+        screen_index,
+        is_portrait: size.height > size.width,
+        width: size.width,
+        height: size.height,
     }
 }
 
-/// 获取所有屏幕的方向信息（Windows 平台）
+/// 在主线程读取所有屏幕的方向信息。
+#[cfg(target_os = "macos")]
+pub async fn get_screen_orientations(app: &AppHandle) -> Result<Vec<ScreenOrientation>> {
+    on_main_thread(app, |mtm| {
+        let screens = NSScreen::screens(mtm);
+        Ok((0..screens.len())
+            .map(|i| screen_orientation(&screens.objectAtIndex(i), i))
+            .collect())
+    })
+    .await
+}
+
+/// Windows 当前使用单一桌面壁纸。
 #[cfg(target_os = "windows")]
-pub fn get_screen_orientations() -> Vec<ScreenOrientation> {
-    // Windows 平台暂时返回空数组
-    vec![]
+pub async fn get_screen_orientations(_app: &AppHandle) -> Result<Vec<ScreenOrientation>> {
+    Ok(Vec::new())
 }
 
 /// 根据屏幕方向计算"该屏幕期望显示的壁纸路径"。
@@ -641,16 +669,6 @@ fn expected_path_for_screen<'a>(
     }
 }
 
-/// 由"横屏壁纸路径"派生"竖屏壁纸路径"（仅做路径推断，不检查文件是否存在）。
-///
-/// 规则：`/foo/20260326.jpg` -> `/foo/20260326r.jpg`
-#[cfg(target_os = "macos")]
-fn derive_portrait_path(landscape: &Path) -> Option<PathBuf> {
-    let parent = landscape.parent()?;
-    let stem = landscape.file_stem()?.to_str()?;
-    Some(parent.join(format!("{}r.jpg", stem)))
-}
-
 /// 判断"竖屏 fallback 提示"是否应当输出（用于降噪）。
 ///
 /// 同一张横屏壁纸下，每个屏幕索引最多触发一次。返回 true 表示本次需要打印。
@@ -665,12 +683,180 @@ fn should_emit_portrait_fallback_notice(screen_index: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::normalize_windows_path;
-    #[cfg(target_os = "macos")]
     use super::*;
-    #[cfg(windows)]
-    use std::path::Path;
+    use std::future::ready;
+
+    #[tokio::test(start_paused = true)]
+    async fn migration_waits_for_every_active_screen_to_report_new_paths() {
+        let before = vec!["old.jpg".into(), "other.jpg".into(), "oldr.jpg".into()];
+        let targets: Vec<PathBuf> = vec!["new.jpg".into(), "other.jpg".into(), "newr.jpg".into()];
+        let replacements = [
+            ("old.jpg".into(), "new.jpg".into()),
+            ("oldr.jpg".into(), "newr.jpg".into()),
+        ];
+        let mut reads = 0;
+        let actual = switch_and_verify_paths(
+            before.clone(),
+            &replacements,
+            |old, new| {
+                assert_eq!(old, before);
+                assert_eq!(new, targets);
+                ready(Ok(()))
+            },
+            || {
+                reads += 1;
+                let mut result = targets.clone();
+                if reads == 1 {
+                    result[2] = before[2].clone();
+                }
+                ready(Ok(result))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, targets);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_switch_or_unconfirmed_readback_prevents_cleanup() {
+        let before = vec![PathBuf::from("old.jpg")];
+        let replacements = [("old.jpg".into(), "new.jpg".into())];
+        assert!(
+            switch_and_verify_paths(
+                before.clone(),
+                &replacements,
+                |_, _| async { anyhow::bail!("write failed") },
+                || async { panic!("must stop after failed switch") }
+            )
+            .await
+            .is_err()
+        );
+        for readback in [before.clone(), Vec::new(), vec!["unexpected.jpg".into()]] {
+            assert!(
+                switch_and_verify_paths(
+                    before.clone(),
+                    &replacements,
+                    |_, _| ready(Ok(())),
+                    || ready(Ok(readback.clone()))
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            switch_and_verify_paths(
+                before,
+                &replacements,
+                |_, _| ready(Ok(())),
+                || async { anyhow::bail!("read failed") }
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn hard_link_migration_changes_the_path_once_even_with_equal_inodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join("20261221.jpg");
+        let new = directory.path().join("20261221_zh-CN_f05f01b4b0c1345f.jpg");
+        std::fs::write(&old, b"test").unwrap();
+        std::fs::hard_link(&old, &new).unwrap();
+        let replacements = [(old.clone(), new.clone())];
+        let mut switched = false;
+        let result = switch_and_verify_paths(
+            vec![old],
+            &replacements,
+            |_, _| {
+                switched = true;
+                ready(Ok(()))
+            },
+            || ready(Ok(vec![new.clone()])),
+        )
+        .await
+        .unwrap();
+        assert!(switched);
+        switch_and_verify_paths(
+            result,
+            &replacements,
+            |_, _| async { panic!("should not reapply an already migrated wallpaper") },
+            || ready(Ok(vec![new.clone()])),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_apply_keeps_the_previous_wallpaper_and_emits_nothing() {
+        let old = PathBuf::from("old.jpg");
+        let cache = tokio::sync::Mutex::new(Some(old.clone()));
+        let result = apply_and_publish(
+            &cache,
+            Path::new("new.jpg"),
+            async { anyhow::bail!("system rejected wallpaper") },
+            |_| panic!("failed apply must not emit a change"),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "system rejected wallpaper");
+        assert_eq!(*cache.lock().await, Some(old));
+    }
+
+    #[tokio::test]
+    async fn apply_waits_for_the_system_before_publishing() {
+        let cache = tokio::sync::Mutex::new(None);
+        let target = Path::new("new.jpg");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut published = Vec::new();
+        let apply = apply_and_publish(
+            &cache,
+            target,
+            async {
+                rx.await?;
+                Ok(())
+            },
+            |path| published.push(path.to_path_buf()),
+        );
+        let confirm = async {
+            // join! 先轮询 apply，确认系统操作尚未返回。
+            assert!(cache.try_lock().is_err());
+            tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(biased; apply, confirm);
+        result.unwrap();
+        assert_eq!(published, [target.to_path_buf()]);
+        assert_eq!(cache.lock().await.as_deref(), Some(target));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn migrated_hard_link_matches_system_wallpaper_but_other_market_does_not() {
+        let folder = std::env::temp_dir().join(format!("bwn-hardlink-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let old = folder.join("20261221.jpg");
+        let new = folder.join("20261221_zh-CN_f05f01b4b0c1345f.jpg");
+        let other = folder.join("20261221_en-US_1234567890abcdef.jpg");
+        std::fs::write(&old, b"wallpaper").unwrap();
+        std::fs::hard_link(&old, &new).unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        assert!(is_current_image(Some(&old), &new));
+        assert!(is_current_image(Some(&new), &new));
+        assert!(!is_current_image(Some(&old), &other));
+        assert!(!is_current_image(None, &new));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn worker_threads_cannot_run_appkit_operations() {
+        let result = std::thread::spawn(|| {
+            with_appkit::<()>(|_| panic!("AppKit must only run on the main thread"))
+        })
+        .join()
+        .unwrap();
+        assert!(result.is_err());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -732,21 +918,27 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn derive_portrait_path_appends_r_suffix() {
+    fn space_restore_keeps_independent_market_paths_for_both_orientations() {
+        let mut expected = ExpectedWallpaper {
+            landscape: "20261221.jpg".into(),
+            portrait: Some("20261221r.jpg".into()),
+        };
+        let landscape = PathBuf::from("20261221_zh-CN_1234567890abcdef.jpg");
+        let portrait = PathBuf::from("20261221_en-US_0123456789abcdefr.jpg");
+        expected.remap(&[("20261221.jpg".into(), landscape.clone())]);
         assert_eq!(
-            derive_portrait_path(Path::new("/foo/20260326.jpg")),
-            Some(PathBuf::from("/foo/20260326r.jpg"))
+            expected.portrait.as_deref(),
+            Some(Path::new("20261221r.jpg"))
         );
-        assert_eq!(
-            derive_portrait_path(Path::new("/Pictures/Bing/2026-04-11.png")),
-            Some(PathBuf::from("/Pictures/Bing/2026-04-11r.jpg"))
-        );
+        expected.remap(&[("20261221r.jpg".into(), portrait.clone())]);
+        assert_eq!(expected.landscape, landscape);
+        assert_eq!(expected.portrait, Some(portrait));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn portrait_fallback_notice_emits_once_per_screen_per_landscape() {
-        // 切换到一张新壁纸 -> 模拟 set_wallpaper_for_all_screens_by_orientation 入口的"重置"
+        // 切换到一张新壁纸 -> 模拟 set_wallpaper_macos 入口的"重置"
         if let Ok(mut state) = PORTRAIT_FALLBACK_NOTICE.lock() {
             state.landscape = Some(PathBuf::from("/tmp/test-a.jpg"));
             state.notified_screens.clear();

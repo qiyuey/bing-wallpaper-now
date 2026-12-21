@@ -3,8 +3,15 @@ use crate::utils;
 use anyhow::{Context, Result};
 use log::{error, info, warn};
 
-const BING_API_URL: &str = "https://www.bing.com/HPImageArchive.aspx";
 const BING_BASE_URL: &str = "https://www.bing.com";
+
+fn origin() -> &'static str {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if let Some(url) = crate::native_e2e::BING_ORIGIN.get() {
+        return url;
+    }
+    BING_BASE_URL
+}
 
 /// Bing API 获取结果
 ///
@@ -30,26 +37,35 @@ pub struct BingFetchResult {
 /// # Returns
 /// `BingFetchResult` 包含图片列表和检测到的实际 mkt
 pub async fn fetch_bing_images(count: u8, idx: u8, mkt: &str) -> Result<BingFetchResult> {
+    fetch_from(
+        &format!("{}/HPImageArchive.aspx", origin()),
+        count,
+        idx,
+        mkt,
+    )
+    .await
+}
+
+async fn fetch_from(endpoint: &str, count: u8, idx: u8, mkt: &str) -> Result<BingFetchResult> {
     let count = count.min(8); // Bing API 限制最多8张
 
-    let url = format!(
-        "{}?format=js&n={}&idx={}&mkt={}",
-        BING_API_URL, count, idx, mkt
-    );
+    let url = format!("{}?format=js&n={}&idx={}&mkt={}", endpoint, count, idx, mkt);
 
     info!(target: "bing_api", "开始请求 Bing API: count={}, idx={}, mkt={}, url={}", count, idx, mkt, url);
 
     let start_time = std::time::Instant::now();
 
-    let response = match reqwest::get(&url).await {
+    let response = match crate::download_manager::HTTP_CLIENT
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    {
         Ok(resp) => {
             let elapsed = start_time.elapsed();
             let status = resp.status();
             info!(target: "bing_api", "Bing API 响应收到: status={}, 耗时={:.2}ms", status, elapsed.as_secs_f64() * 1000.0);
-
-            if !status.is_success() {
-                warn!(target: "bing_api", "Bing API 返回非成功状态: status={}", status);
-            }
 
             resp
         }
@@ -112,7 +128,7 @@ pub async fn fetch_bing_images(count: u8, idx: u8, mkt: &str) -> Result<BingFetc
         .into_iter()
         .map(|mut img| {
             if !img.url.starts_with("http") {
-                img.url = format!("{}{}", BING_BASE_URL, img.url);
+                img.url = format!("{}{}", origin(), img.url);
             }
             // 如果 API 日期超前于本地日期，减一天对齐
             if needs_adjustment {
@@ -168,30 +184,17 @@ fn subtract_one_day(date_str: &str) -> String {
 /// * `urlbase` - 从 Bing API 获取的 urlbase 字段
 /// * `resolution` - 分辨率,例如 "1920x1080", "UHD" 等
 pub fn get_wallpaper_url(urlbase: &str, resolution: &str) -> String {
-    format!("{}{}_{}.jpg", BING_BASE_URL, urlbase, resolution)
+    format!("{}{}_{}.jpg", origin(), urlbase, resolution)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // 测试辅助函数：将日期字符串减一天
-    fn subtract_one_day(date_str: &str) -> String {
-        use chrono::{Datelike, NaiveDate};
-
-        if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y%m%d")
-            && let Some(prev_day) = date.pred_opt()
-        {
-            return format!(
-                "{:04}{:02}{:02}",
-                prev_day.year(),
-                prev_day.month(),
-                prev_day.day()
-            );
-        }
-
-        date_str.to_string()
-    }
+    use crate::{
+        download_manager, storage,
+        test_http::{jpeg, serve_once},
+    };
 
     #[tokio::test]
     #[ignore = "Network test ignored by default. Run with: BING_TEST=1 cargo test -- --ignored"]
@@ -272,46 +275,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_bing_images_count_clamping() {
-        // Test that count > 8 is clamped to 8
-        // We can't test actual fetching without network, but we can verify the logic
-        let count = 10u8; // Greater than max (8)
-        let clamped_count = count.min(8);
-        assert_eq!(clamped_count, 8, "Count should be clamped to 8");
-
-        let count = 3u8; // Within range
-        let clamped_count = count.min(8);
-        assert_eq!(clamped_count, 3, "Count should remain as is");
-    }
-
-    #[test]
-    fn test_bing_api_url_format() {
-        // Verify the expected URL format
-        let expected_format = format!(
-            "{}?format=js&n={}&idx={}&mkt={}",
-            BING_API_URL, 3, 0, "zh-CN"
+    async fn first_fetch_saves_actual_market_and_reopens_the_downloaded_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let archive = serde_json::json!({"images": [{
+            "url": "/th?id=OHR.Lake_ZH-CN1234567890_1920x1080.jpg",
+            "urlbase": "/th?id=OHR.Lake_ZH-CN1234567890",
+            "startdate": "20240505", "enddate": "20240506",
+            "copyright": "Lake", "title": "Morning",
+            "copyrightlink": "https://www.bing.com/search?q=lake&mkt=zh-cn"
+        }]});
+        let (origin, request) = serve_once("200 OK", archive.to_string().as_bytes(), None).await;
+        let result = fetch_from(&format!("{origin}/HPImageArchive.aspx"), 10, 1, "en-US")
+            .await
+            .unwrap();
+        assert_eq!(
+            request.await.unwrap(),
+            "GET /HPImageArchive.aspx?format=js&n=8&idx=1&mkt=en-US HTTP/1.1\r\n"
         );
-        assert!(expected_format.contains("format=js"));
-        assert!(expected_format.contains("n=3"));
-        assert!(expected_format.contains("idx=0"));
-        assert!(expected_format.contains("mkt=zh-CN"));
+        let market = result.actual_mkt.unwrap();
+        assert_eq!(market, "zh-CN");
+        assert!(result.images[0].url.starts_with("https://www.bing.com/th?"));
+        let items = result.images.into_iter().map(Into::into).collect();
+        let report = storage::save_wallpapers_metadata(items, folder, &market)
+            .await
+            .unwrap();
+        assert_eq!(report.new_count, 1);
+
+        let index = storage::get_index_snapshot(folder).await.unwrap();
+        let item = &index.mkt[&market]["20240506"];
+        let path = folder.join(index.image_name(item, &market, false));
+        let body = jpeg(45);
+        let (origin, request) = serve_once("200 OK", &body, None).await;
+        let url = get_wallpaper_url(&item.urlbase, "UHD").replace(BING_BASE_URL, &origin);
+        download_manager::download_image(&url, &path).await.unwrap();
+        assert_eq!(
+            request.await.unwrap(),
+            "GET /th?id=OHR.Lake_ZH-CN1234567890_UHD.jpg HTTP/1.1\r\n"
+        );
+        assert!(
+            storage::get_local_wallpapers(folder, "en-US")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (found, portrait) = storage::wallpaper_for_file(folder, &path, &market)
+            .await
+            .unwrap();
+        assert!(!portrait);
+        assert_eq!(found.title, "Morning");
+        assert_eq!(std::fs::read(path).unwrap(), body);
     }
 
     #[test]
     fn test_constants_validity() {
         // Test that constants are valid
-        assert!(BING_API_URL.starts_with("https://"));
         assert!(BING_BASE_URL.starts_with("https://"));
-        assert!(BING_API_URL.contains("bing.com"));
         assert_eq!(BING_BASE_URL, "https://www.bing.com");
     }
 
     #[tokio::test]
-    async fn test_fetch_bing_images_invalid_url() {
-        // Test error handling for network failures
-        // This will fail due to the real URL, but we're testing error handling
-        let result = reqwest::get("https://invalid-domain-that-does-not-exist-12345.com").await;
-        assert!(result.is_err(), "Should fail for invalid domain");
+    async fn archive_rejects_http_errors_and_invalid_json() {
+        for (status, expected) in [
+            ("503 Service Unavailable", "Failed to fetch"),
+            ("200 OK", "Failed to parse"),
+        ] {
+            let (url, request) = serve_once(status, b"offline", None).await;
+            let error = fetch_from(&url, 3, 0, "zh-CN").await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:?}");
+            assert_eq!(
+                request.await.unwrap(),
+                "GET /?format=js&n=3&idx=0&mkt=zh-CN HTTP/1.1\r\n"
+            );
+        }
     }
 
     #[test]

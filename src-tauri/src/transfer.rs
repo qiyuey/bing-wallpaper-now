@@ -1,6 +1,6 @@
-use log::{info, warn};
+use log::info;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tauri::Emitter;
 
 use crate::{AppState, index_manager, models, storage};
@@ -20,92 +20,14 @@ pub(crate) struct TransferResult {
     mkt_count: usize,
 }
 
-/// 图片复制结果
-struct ImageCopyResult {
-    copied: usize,
-    skipped: usize,
-    failed: usize,
-}
-
-/// 复制壁纸图片文件（仅复制目标目录中不存在的文件）
-///
-/// 识别 YYYYMMDD.jpg 和 YYYYMMDDr.jpg 格式的壁纸文件，
-/// 使用 atomic copy（先写临时文件再 rename）确保数据完整性。
-async fn copy_wallpaper_images(
-    source_dir: &Path,
-    target_dir: &Path,
-    log_target: &str,
-) -> Result<ImageCopyResult, String> {
-    let mut copied: usize = 0;
-    let mut skipped: usize = 0;
-    let mut failed: usize = 0;
-
-    let mut read_dir = tokio::fs::read_dir(source_dir)
-        .await
-        .map_err(|e| format!("Failed to read source directory: {}", e))?;
-
-    while let Some(entry) = read_dir
-        .next_entry()
-        .await
-        .map_err(|e| format!("Failed to read directory entry: {}", e))?
-    {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-
-        if !name.ends_with(".jpg") {
-            continue;
-        }
-        let stem = name
-            .strip_suffix("r.jpg")
-            .or_else(|| name.strip_suffix(".jpg"));
-        match stem {
-            Some(s) if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) => {}
-            _ => continue,
-        }
-
-        let target_file = target_dir.join(&*name);
-        if tokio::fs::try_exists(&target_file).await.unwrap_or(false) {
-            skipped += 1;
-            continue;
-        }
-
-        let source_file = entry.path();
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos();
-        let temp_file = target_dir.join(format!("{}.{}{:x}.tmp", name, std::process::id(), nonce));
-        if let Err(e) = tokio::fs::copy(&source_file, &temp_file).await {
-            warn!(target: log_target, "Failed to copy {}: {}", name, e);
-            let _ = tokio::fs::remove_file(&temp_file).await;
-            failed += 1;
-            continue;
-        }
-        if let Err(e) = tokio::fs::rename(&temp_file, &target_file).await {
-            warn!(target: log_target, "Failed to rename temp file {}: {}", name, e);
-            let _ = tokio::fs::remove_file(&temp_file).await;
-            failed += 1;
-            continue;
-        }
-        copied += 1;
-    }
-
-    Ok(ImageCopyResult {
-        copied,
-        skipped,
-        failed,
-    })
-}
-
-/// 合并元数据到目标目录（best-effort：单个 mkt 失败不中断整体）
+/// 合并元数据。目标索引无法读取时终止操作，避免覆盖旧索引或拷贝无归属的图片。
 ///
 /// 使用 `storage::save_wallpapers_metadata`，走全局 IndexManager 缓存，
 /// 确保写入后同一目录的后续读取能看到最新数据。
 async fn merge_metadata_to_directory(
     source_mkt: &indexmap::IndexMap<String, indexmap::IndexMap<String, models::LocalWallpaper>>,
     directory: &Path,
-    log_target: &str,
-) -> (usize, usize, usize) {
+) -> Result<(usize, usize, usize), String> {
     let mut metadata_new: usize = 0;
     let mut metadata_updated: usize = 0;
     let mut metadata_skipped: usize = 0;
@@ -113,20 +35,14 @@ async fn merge_metadata_to_directory(
     for (mkt, wallpapers_map) in source_mkt {
         let wallpapers: Vec<_> = wallpapers_map.values().cloned().collect();
         let total = wallpapers.len();
-        match storage::save_wallpapers_metadata(wallpapers, directory, mkt).await {
-            Ok(result) => {
-                metadata_new += result.new_count;
-                metadata_updated += result.validated - result.new_count;
-                metadata_skipped += total - result.validated;
-            }
-            Err(e) => {
-                warn!(target: log_target, "Failed to merge metadata for mkt {}: {}", mkt, e);
-                metadata_skipped += total;
-            }
-        }
+        let result = storage::save_wallpapers_metadata(wallpapers, directory, mkt)
+            .await
+            .map_err(|e| format!("Failed to merge metadata for {mkt}: {e}"))?;
+        metadata_new += result.new_count;
+        metadata_updated += result.validated - result.new_count;
+        metadata_skipped += total - result.validated;
     }
-
-    (metadata_new, metadata_updated, metadata_skipped)
+    Ok((metadata_new, metadata_updated, metadata_skipped))
 }
 
 /// 检查两个路径是否指向同一目录
@@ -134,6 +50,38 @@ fn is_same_directory(a: &Path, b: &Path) -> bool {
     let a_canonical = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let b_canonical = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
     a_canonical == b_canonical
+}
+
+/// 导入和导出走同一写入流程，先验证并合并索引，再复制图片和重建共享引用。
+async fn transfer_data(
+    index: &models::WallpaperIndex,
+    from: &Path,
+    to: &Path,
+) -> Result<TransferResult, String> {
+    let mkt_count = index.mkt.len();
+    if mkt_count == 0 {
+        return Err("NO_DATA".into());
+    }
+    storage::ensure_wallpaper_directory(to)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (metadata_new, metadata_updated, metadata_skipped) =
+        merge_metadata_to_directory(&index.mkt, to).await?;
+    let images = storage::copy_wallpaper_images(index, from, to)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::image_migration::transfer_references(index, from, to)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(TransferResult {
+        metadata_new,
+        metadata_updated,
+        metadata_skipped,
+        images_copied: images.copied,
+        images_skipped: images.skipped,
+        images_failed: images.failed,
+        mkt_count,
+    })
 }
 
 /// 从外部壁纸目录导入数据（index.json + 壁纸图片）
@@ -146,54 +94,24 @@ pub(crate) async fn import_wallpapers(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<TransferResult, String> {
-    let source_path = PathBuf::from(&source_dir);
-
-    if !source_path.is_dir() {
-        return Err("NOT_DIRECTORY".to_string());
-    }
-
     let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
-
-    if is_same_directory(&source_path, &wallpaper_dir) {
-        return Err("SAME_DIRECTORY".to_string());
-    }
-
-    let external_index = index_manager::IndexManager::load_external_index(&source_path)
-        .await
-        .map_err(|e| format!("Failed to load external index: {}", e))?;
-
-    if external_index.mkt.is_empty() {
-        return Err("NO_DATA".to_string());
-    }
-
-    storage::ensure_wallpaper_directory(&wallpaper_dir)
-        .await
-        .map_err(|e| format!("Failed to ensure wallpaper directory: {}", e))?;
-
-    let mkt_count = external_index.mkt.len();
-    let (metadata_new, metadata_updated, metadata_skipped) =
-        merge_metadata_to_directory(&external_index.mkt, &wallpaper_dir, "import").await;
-
-    let images = copy_wallpaper_images(&source_path, &wallpaper_dir, "import").await?;
-
-    info!(
-        target: "import",
-        "导入完成: 新增 {} 条, 更新 {} 条, 跳过 {} 条, 图片复制 {} 张, 跳过 {} 张, 失败 {} 张, {} 个 mkt",
-        metadata_new, metadata_updated, metadata_skipped,
-        images.copied, images.skipped, images.failed, mkt_count
-    );
-
+    let result = import_from(Path::new(&source_dir), &wallpaper_dir).await?;
+    info!(target: "import", "导入完成: {result:?}");
     let _ = app.emit("wallpaper-updated", ());
+    Ok(result)
+}
 
-    Ok(TransferResult {
-        metadata_new,
-        metadata_updated,
-        metadata_skipped,
-        images_copied: images.copied,
-        images_skipped: images.skipped,
-        images_failed: images.failed,
-        mkt_count,
-    })
+async fn import_from(source: &Path, library: &Path) -> Result<TransferResult, String> {
+    if !source.is_dir() {
+        return Err("NOT_DIRECTORY".into());
+    }
+    if is_same_directory(source, library) {
+        return Err("SAME_DIRECTORY".into());
+    }
+    let index = index_manager::IndexManager::load_external_index(source)
+        .await
+        .map_err(|e| format!("Failed to load external index: {e}"))?;
+    transfer_data(&index, source, library).await
 }
 
 /// 将当前壁纸数据导出到指定目录（index.json + 壁纸图片）
@@ -205,52 +123,125 @@ pub(crate) async fn export_wallpapers(
     target_dir: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<TransferResult, String> {
-    let target_path = PathBuf::from(&target_dir);
-
-    if !target_path.is_dir() {
-        return Err("NOT_DIRECTORY".to_string());
-    }
-
     let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
+    let result = export_to(&wallpaper_dir, Path::new(&target_dir)).await?;
+    info!(target: "export", "导出完成: {result:?}");
+    Ok(result)
+}
 
-    if is_same_directory(&wallpaper_dir, &target_path) {
-        return Err("SAME_DIRECTORY".to_string());
+async fn export_to(library: &Path, target: &Path) -> Result<TransferResult, String> {
+    if !target.is_dir() {
+        return Err("NOT_DIRECTORY".into());
+    }
+    if is_same_directory(library, target) {
+        return Err("SAME_DIRECTORY".into());
+    }
+    let index = storage::get_index_snapshot(library)
+        .await
+        .map_err(|e| format!("Failed to load current index: {e}"))?;
+    let result = transfer_data(&index, library, target).await;
+    storage::remove_index_manager(target);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_http::jpeg;
+    use std::fs;
+
+    fn legacy_library(version: u32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let market_key = if version == 4 {
+            "wallpapers_by_language"
+        } else {
+            "mkt"
+        };
+        let index = serde_json::json!({
+            "version": version, "last_updated": "2024-05-06T00:00:00Z",
+            (market_key): {
+                "en-US": {"20240506": {
+                    "t": "Lake", "c": "Author", "l": "https://www.bing.com/search?q=lake",
+                    "d": "20240506", "u": "/th?id=OHR.Lake_EN-US1234567890"
+                }}
+            }
+        });
+        fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+        fs::write(dir.path().join("20240506.jpg"), jpeg(100)).unwrap();
+        fs::write(dir.path().join("20240506r.jpg"), jpeg(200)).unwrap();
+        fs::write(dir.path().join("personal.jpg"), jpeg(50)).unwrap();
+        dir
     }
 
-    let source_index = storage::get_index_snapshot(&wallpaper_dir)
-        .await
-        .map_err(|e| format!("Failed to load current index: {}", e))?;
+    #[tokio::test]
+    async fn legacy_import_export_and_reimport_preserve_photos_and_metadata() {
+        for version in [4, 5] {
+            let old = legacy_library(version);
+            let original_index = fs::read(old.path().join("index.json")).unwrap();
+            let library = tempfile::tempdir().unwrap();
+            let export = tempfile::tempdir().unwrap();
+            let restored = tempfile::tempdir().unwrap();
+            let initial = import_from(old.path(), library.path()).await.unwrap();
+            assert_eq!((initial.metadata_new, initial.images_copied), (1, 2));
+            assert_eq!(
+                fs::read(old.path().join("index.json")).unwrap(),
+                original_index
+            );
+            let exported = export_to(library.path(), export.path()).await.unwrap();
+            assert_eq!((exported.metadata_new, exported.images_copied), (1, 2));
+            let imported = import_from(export.path(), restored.path()).await.unwrap();
+            assert_eq!((imported.metadata_new, imported.images_copied), (1, 2));
+            let repeated = import_from(export.path(), restored.path()).await.unwrap();
+            assert_eq!(
+                (
+                    repeated.metadata_new,
+                    repeated.images_copied,
+                    repeated.images_skipped
+                ),
+                (0, 0, 2)
+            );
 
-    if source_index.mkt.is_empty() {
-        return Err("NO_DATA".to_string());
+            let expected: serde_json::Value = serde_json::from_slice(&original_index).unwrap();
+            let market = if version == 4 {
+                "wallpapers_by_language"
+            } else {
+                "mkt"
+            };
+            for folder in [library.path(), export.path(), restored.path()] {
+                let index = storage::get_index_snapshot(folder).await.unwrap();
+                assert_eq!(index.version, 6);
+                assert_eq!(serde_json::to_value(&index.mkt).unwrap(), expected[market]);
+                assert_eq!(fs::read_dir(folder).unwrap().count(), 3);
+                let item = &index.mkt["en-US"]["20240506"];
+                for (portrait, original) in [(false, "20240506.jpg"), (true, "20240506r.jpg")] {
+                    let path = folder.join(index.image_name(item, "en-US", portrait));
+                    assert_eq!(
+                        fs::read(path).unwrap(),
+                        fs::read(old.path().join(original)).unwrap()
+                    );
+                }
+            }
+        }
     }
 
-    storage::ensure_wallpaper_directory(&target_path)
-        .await
-        .map_err(|e| format!("Failed to ensure target directory: {}", e))?;
-
-    let mkt_count = source_index.mkt.len();
-    let (metadata_new, metadata_updated, metadata_skipped) =
-        merge_metadata_to_directory(&source_index.mkt, &target_path, "export").await;
-
-    let images = copy_wallpaper_images(&wallpaper_dir, &target_path, "export").await?;
-
-    storage::remove_index_manager(&target_path);
-
-    info!(
-        target: "export",
-        "导出完成: 新增 {} 条, 更新 {} 条, 跳过 {} 条, 图片复制 {} 张, 跳过 {} 张, 失败 {} 张, {} 个 mkt",
-        metadata_new, metadata_updated, metadata_skipped,
-        images.copied, images.skipped, images.failed, mkt_count
-    );
-
-    Ok(TransferResult {
-        metadata_new,
-        metadata_updated,
-        metadata_skipped,
-        images_copied: images.copied,
-        images_skipped: images.skipped,
-        images_failed: images.failed,
-        mkt_count,
-    })
+    #[tokio::test]
+    async fn broken_destination_blocks_copy_and_preserves_existing_files() {
+        let source = legacy_library(5);
+        let target = tempfile::tempdir().unwrap();
+        let index = target.path().join("index.json");
+        fs::write(&index, b"{broken").unwrap();
+        assert!(import_from(source.path(), target.path()).await.is_err());
+        assert_eq!(fs::read(index).unwrap(), b"{broken");
+        assert_eq!(fs::read_dir(target.path()).unwrap().count(), 1);
+        assert_eq!(
+            import_from(source.path(), &source.path().join("."))
+                .await
+                .unwrap_err(),
+            "SAME_DIRECTORY"
+        );
+        assert_eq!(
+            export_to(source.path(), source.path()).await.unwrap_err(),
+            "SAME_DIRECTORY"
+        );
+    }
 }

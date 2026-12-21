@@ -180,6 +180,18 @@ fn show_windows_notification(
     Ok(())
 }
 
+/// macOS 会把附件移动到通知中心。只交给系统可丢弃的临时文件，绝不传图库路径。
+#[cfg(target_os = "macos")]
+async fn notification_attachment(source: &std::path::Path) -> std::io::Result<tempfile::TempPath> {
+    let copy = tempfile::Builder::new()
+        .prefix("bing-wallpaper-notification-")
+        .suffix(".jpg")
+        .tempfile()?
+        .into_temp_path();
+    tokio::fs::copy(source, &copy).await?;
+    Ok(copy)
+}
+
 #[cfg(target_os = "macos")]
 async fn send_macos_notification(
     app: AppHandle,
@@ -198,14 +210,26 @@ async fn send_macos_notification(
     let mut notification = mac_usernotifications::Notification::new()
         .title(title)
         .message(body);
-    if let Some(path) = image_path {
-        notification = notification.image_path(path.to_string_lossy());
+    let attachment = match image_path {
+        Some(source) => match notification_attachment(&source).await {
+            Ok(file) => Some(file),
+            Err(error) => {
+                warn!(target: "notification", "无法创建通知临时附件，改为发送文字: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(file) = &attachment {
+        notification = notification.image_path(file.to_string_lossy());
     }
 
     let handle = notification
         .send()
         .await
         .map_err(|e| format!("发送系统通知失败: {e}"))?;
+    // 保持临时附件到系统受理请求。未被移动的副本会在此清理，发送出错则由 Drop 清理。
+    drop(attachment);
 
     if let NotificationClickAction::ShowMainWindow = click_action {
         tauri::async_runtime::spawn(async move {
@@ -235,6 +259,30 @@ pub(crate) async fn send_system_notification(
     image_path: Option<PathBuf>,
     click_action: NotificationClickAction,
 ) -> Result<(), String> {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(app.config()) {
+        // 测试系统接管附件后的原图完整性，全程不请求通知权限。
+        let source =
+            image_path.ok_or_else(|| format!("Unexpected notification: {title} {body}"))?;
+        let output = std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join("notification.jpg");
+        #[cfg(target_os = "macos")]
+        {
+            let attachment = notification_attachment(&source)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokio::fs::rename(attachment, output)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(windows)]
+        tokio::fs::copy(source, output)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     #[cfg(target_os = "macos")]
     {
         send_macos_notification(app, title, body, image_path, click_action).await
@@ -273,6 +321,38 @@ mod tests {
             end_date: date.to_string(),
             urlbase: String::new(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn notification_center_can_move_an_attachment_without_removing_the_wallpaper() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("wallpaper.jpg");
+        std::fs::write(&source, b"wallpaper").unwrap();
+        let first = notification_attachment(&source).await.unwrap();
+        let second = notification_attachment(&source).await.unwrap();
+        let second_path = second.to_path_buf();
+        assert_ne!(first.to_path_buf(), second_path);
+        assert_eq!(first.extension().unwrap(), "jpg");
+        // 模拟系统接管附件，另一条未被系统接管，必须自动清理。
+        let moved = dir.path().join("delivered.jpg");
+        std::fs::rename(&first, &moved).unwrap();
+        drop(first);
+        drop(second);
+        assert!(!second_path.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"wallpaper");
+        assert_eq!(std::fs::read(&source).unwrap(), b"wallpaper");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unavailable_notification_image_never_returns_the_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            notification_attachment(&dir.path().join("missing.jpg"))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

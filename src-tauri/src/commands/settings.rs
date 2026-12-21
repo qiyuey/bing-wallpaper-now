@@ -60,17 +60,11 @@ pub(crate) async fn get_settings(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<AppSettings, String> {
-    let stored_settings = settings_store::load_settings(&app).unwrap_or_else(|e| {
+    let mut current = state.settings.lock().await;
+    let mut settings = settings_store::load_settings(&app).unwrap_or_else(|e| {
         warn!(target: "settings", "从 store 加载设置失败: {}，使用内存中的设置", e);
-        tauri::async_runtime::block_on(async { state.settings.lock().await.clone() })
+        current.clone()
     });
-
-    {
-        let mut settings = state.settings.lock().await;
-        *settings = stored_settings.clone();
-    }
-
-    let mut settings = stored_settings;
 
     let autostart_manager = app.autolaunch();
     let is_enabled = autostart_manager
@@ -89,10 +83,7 @@ pub(crate) async fn get_settings(
     settings.compute_resolved_language();
     settings.normalize_mkt();
 
-    {
-        let mut app_settings = state.settings.lock().await;
-        *app_settings = settings.clone();
-    }
+    *current = settings.clone();
 
     Ok(settings)
 }
@@ -120,6 +111,11 @@ pub(crate) async fn update_settings(
     });
 
     if new_settings.launch_at_startup != current_autostart_enabled {
+        #[cfg(all(debug_assertions, feature = "native-e2e"))]
+        if crate::native_e2e::enabled(app.config()) {
+            return Err("Native E2E cannot modify login items".into());
+        }
+
         if new_settings.launch_at_startup {
             if !can_enable_autostart_for_current_build() {
                 return Err("Debug 构建禁止启用开机自启动，请使用正式版启用该功能".to_string());
@@ -137,37 +133,40 @@ pub(crate) async fn update_settings(
         }
     }
 
-    *settings = new_settings.clone();
-    drop(settings);
-
-    {
-        let mut wallpaper_dir = state.wallpaper_directory.lock().await;
-        if let Some(ref new_dir) = new_settings.save_directory {
-            *wallpaper_dir = PathBuf::from(new_dir);
-        } else {
-            *wallpaper_dir =
-                storage::get_default_wallpaper_directory().map_err(|e| e.to_string())?;
-        }
-    }
-
+    let directory = match &new_settings.save_directory {
+        Some(dir) => PathBuf::from(dir),
+        None => storage::get_default_wallpaper_directory().map_err(|e| e.to_string())?,
+    };
     settings_store::save_settings(&app, &new_settings)
         .map_err(|e| format!("保存设置到 store 失败: {}", e))?;
+    // 在同一把设置锁内发布市场和目录，避免旧的网络响应在切换过程中回写。
+    let source_changed =
+        settings.save_directory != new_settings.save_directory || new_settings.mkt != old_mkt;
+    if source_changed {
+        *state.last_update_time.lock().await = None;
+    }
+    *state.wallpaper_directory.lock().await = directory;
+    *settings = new_settings.clone();
+
+    if source_changed {
+        info!(target: "settings", "市场或目录已切换，清空 last_actual_mkt");
+        *state.last_actual_mkt.lock().await = None;
+        if let Ok(mut runtime_state) = runtime_state::load_runtime_state(&app) {
+            runtime_state.last_actual_mkt = None;
+            runtime_state.last_check_time = None;
+            runtime_state.last_successful_update = None;
+            if let Err(e) = runtime_state::save_runtime_state(&app, &runtime_state) {
+                warn!(target: "settings", "持久化清空 last_actual_mkt 失败: {}", e);
+            }
+        }
+    }
 
     state
         .settings_tx
         .send(new_settings.clone())
         .map_err(|e| format!("广播设置失败: {e}"))?;
 
-    if new_settings.mkt != old_mkt {
-        info!(target: "settings", "mkt 从 {} 切换到 {}，清空 last_actual_mkt", old_mkt, new_settings.mkt);
-        *state.last_actual_mkt.lock().await = None;
-        if let Ok(mut runtime_state) = runtime_state::load_runtime_state(&app) {
-            runtime_state.last_actual_mkt = None;
-            if let Err(e) = runtime_state::save_runtime_state(&app, &runtime_state) {
-                warn!(target: "settings", "持久化清空 last_actual_mkt 失败: {}", e);
-            }
-        }
-    }
+    drop(settings);
 
     if new_settings.language != old_language {
         info!(target: "settings", "语言从 {} 切换到 {}，更新托盘菜单", old_language, new_settings.language);

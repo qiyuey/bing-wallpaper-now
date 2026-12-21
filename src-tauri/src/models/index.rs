@@ -9,9 +9,10 @@ use super::wallpaper::LocalWallpaper;
 /// 索引版本号说明：
 /// - v4: 使用短字段名和紧凑格式，壁纸按 `wallpapers_by_language` 分组
 /// - v5: 将 `wallpapers_by_language` 重命名为 `mkt`，语义更准确
+/// - v6: 图片按日期、市场、图源和屏幕方向定位
 ///
 /// 迁移说明：
-/// - v4 → v5：自动备份旧文件为 `index.json.v4.bak`，将 `wallpapers_by_language` 迁移为 `mkt`
+/// - v4/v5 → v6：先将旧日期文件映射到市场和图源，再原子写入新版索引
 /// - 通过 `#[serde(alias = "wallpapers_by_language")]` 保证反序列化兼容
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WallpaperIndex {
@@ -19,6 +20,12 @@ pub struct WallpaperIndex {
     pub version: u32,
     /// 最后更新时间
     pub last_updated: DateTime<Utc>,
+    /// 只在读取过渡版 v5 时识别已迁移的图片。v6 仅以版本号判定。
+    #[serde(default, rename = "scoped_images", skip_serializing)]
+    pub(crate) v5_scoped_images: bool,
+    /// 仅同日、同方向、逐字节相同的市场图片可共用文件。键包含原图源指纹。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) shared_images: std::collections::BTreeMap<String, String>,
     /// 按市场代码（mkt）分组的壁纸列表
     /// 外层 key = mkt（如 "zh-CN", "en-US", "ja-JP"），内层 key = end_date
     /// 使用 end_date 作为 key，因为文件名也使用 end_date（Bing 的 startdate 是昨天，enddate 才是今天）
@@ -34,20 +41,24 @@ impl Default for WallpaperIndex {
 }
 
 impl WallpaperIndex {
-    /// 索引版本常量
-    ///
-    /// v4: 使用短字段名和紧凑格式
-    /// v5: wallpapers_by_language → mkt
-    pub const VERSION: u32 = 5;
+    /// v6 首次把市场、图源与方向纳入图片文件名。
+    pub const VERSION: u32 = 6;
 
-    /// 支持从此版本迁移升级（v4 → v5）
-    pub const MIGRATE_FROM_VERSION: u32 = 4;
+    /// 最早可直接迁移的版本。
+    pub const MIN_SUPPORTED_VERSION: u32 = 4;
+
+    /// 仅在图片仍按日期命名时尝试复用旧文件。
+    pub(crate) fn uses_date_filenames(&self) -> bool {
+        self.version == 4 || (self.version == 5 && !self.v5_scoped_images)
+    }
 
     /// 创建新索引
     pub fn new() -> Self {
         Self {
             version: Self::VERSION,
             last_updated: Utc::now(),
+            v5_scoped_images: false,
+            shared_images: Default::default(),
             mkt: IndexMap::new(),
         }
     }

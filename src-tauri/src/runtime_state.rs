@@ -16,7 +16,7 @@ const RUNTIME_STORE_FILE: &str = ".runtime.json";
 /// 从 store 加载运行时状态
 pub fn load_runtime_state(app: &AppHandle) -> Result<AppRuntimeState> {
     let store = app
-        .store(RUNTIME_STORE_FILE)
+        .store(crate::settings_store::store_path(app, RUNTIME_STORE_FILE))
         .map_err(|e| anyhow::anyhow!("Failed to access runtime store: {}", e))?;
 
     match store.get(RUNTIME_STATE_KEY) {
@@ -33,7 +33,7 @@ pub fn load_runtime_state(app: &AppHandle) -> Result<AppRuntimeState> {
 /// 保存运行时状态
 pub fn save_runtime_state(app: &AppHandle, state: &AppRuntimeState) -> Result<()> {
     let store = app
-        .store(RUNTIME_STORE_FILE)
+        .store(crate::settings_store::store_path(app, RUNTIME_STORE_FILE))
         .map_err(|e| anyhow::anyhow!("Failed to access runtime store: {}", e))?;
 
     let value = serde_json::to_value(state)

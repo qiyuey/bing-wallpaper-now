@@ -10,10 +10,21 @@ use tauri_plugin_store::StoreExt;
 const SETTINGS_STORE_FILE: &str = "settings.json";
 const SETTINGS_KEY: &str = "app_settings";
 
+/// 两种持久化文件在原生测试中都只写入本轮临时目录。
+pub(crate) fn store_path(_app: &AppHandle, name: &str) -> std::path::PathBuf {
+    #[cfg(all(debug_assertions, feature = "native-e2e"))]
+    if crate::native_e2e::enabled(_app.config()) {
+        return std::env::current_dir()
+            .expect("missing E2E working directory")
+            .join(name);
+    }
+    name.into()
+}
+
 /// 从 store 加载设置
 pub fn load_settings(app: &AppHandle) -> anyhow::Result<AppSettings> {
     let store = app
-        .store(SETTINGS_STORE_FILE)
+        .store(store_path(app, SETTINGS_STORE_FILE))
         .map_err(|e| anyhow::anyhow!("Failed to access store: {}", e))?;
 
     match store.get(SETTINGS_KEY) {
@@ -39,7 +50,7 @@ pub fn load_settings(app: &AppHandle) -> anyhow::Result<AppSettings> {
 /// 保存设置到 store
 pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> anyhow::Result<()> {
     let store = app
-        .store(SETTINGS_STORE_FILE)
+        .store(store_path(app, SETTINGS_STORE_FILE))
         .map_err(|e| anyhow::anyhow!("Failed to access store: {}", e))?;
 
     let value = serde_json::to_value(settings)
