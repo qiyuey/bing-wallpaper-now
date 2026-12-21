@@ -1,6 +1,10 @@
 import type { Page } from "@playwright/test";
 import type { AppSettings, MarketStatus } from "../../src/types";
-import type { TransferResult } from "../../src/utils/transferHelpers";
+import type {
+  RepairProgress,
+  RepairResult,
+  TransferResult,
+} from "../../src/utils/transferHelpers";
 
 export interface TauriCall {
   cmd: string;
@@ -19,7 +23,10 @@ interface TauriMockOptions {
 
 interface TauriControls {
   calls: TauriCall[];
-  emit: (event: string, payload?: string | MarketStatus) => void;
+  emit: (
+    event: string,
+    payload?: string | MarketStatus | RepairProgress,
+  ) => void;
   finish: () => void;
 }
 
@@ -268,6 +275,17 @@ export async function installTauriMock(
           if (missingImages.has(fileName)) emit("image-downloaded", fileName);
           return null;
         }
+        case "repair_wallpapers": {
+          const missing = [...missingImages];
+          for (const name of missing) emit("image-downloaded", name);
+          emit("wallpaper-updated", { reloadOnly: true });
+          return {
+            images_recovered: missing.length,
+            duplicates_removed: 0,
+            unresolved: 0,
+            images_failed: 0,
+          } satisfies RepairResult;
+        }
         case "import_wallpapers":
         case "export_wallpapers": {
           const importing = cmd === "import_wallpapers";
@@ -425,7 +443,7 @@ export async function getTauriCalls(page: Page): Promise<TauriCall[]> {
 export async function emitTauriEvent(
   page: Page,
   event: string,
-  payload?: string | MarketStatus,
+  payload?: string | MarketStatus | RepairProgress,
 ) {
   await page.evaluate(
     ({ event, payload }) => window.__BWN_E2E__!.emit(event, payload),

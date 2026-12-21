@@ -7,7 +7,9 @@ import { ThemeProvider } from "../contexts/ThemeContext";
 import * as dialog from "@tauri-apps/plugin-dialog";
 import * as useSettingsModule from "../hooks/useSettings";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AppSettings } from "../types";
+import type { RepairResult } from "../utils/transferHelpers";
 
 vi.mock("@tauri-apps/api/core");
 vi.mock("@tauri-apps/plugin-dialog");
@@ -724,6 +726,142 @@ describe("Settings", () => {
     });
   }
 
+  describe("library repair", () => {
+    const unchanged: RepairResult = {
+      images_recovered: 0,
+      duplicates_removed: 0,
+      unresolved: 0,
+      images_failed: 0,
+    };
+
+    it("repairs the current library without a picker and refreshes the statistics", async () => {
+      let finish!: (value: RepairResult) => void;
+      mockInvokeWith((cmd) => {
+        if (cmd === "repair_wallpapers")
+          return new Promise<RepairResult>((resolve) => {
+            finish = resolve;
+          });
+      });
+      renderWithTheme(<Settings onClose={mockOnClose} />);
+      const repair = await screen.findByRole("button", { name: "修复" });
+      expect(repair).toHaveAccessibleDescription(/当前图库.*联网.*原图会保留/);
+      vi.mocked(invoke).mockClear();
+      fireEvent.click(repair);
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("repair_wallpapers"),
+      );
+      expect(repair).toHaveTextContent("修复中…");
+      expect(repair).toHaveAttribute("aria-busy", "true");
+      for (const name of ["导入", "导出", "更改", "修复中…"]) {
+        const button = screen.getByRole("button", { name });
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+      expect(screen.getByLabelText("壁纸市场")).toBeDisabled();
+      expect(dialog.open).not.toHaveBeenCalled();
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "repair_wallpapers"),
+      ).toHaveLength(1);
+      const event = "wallpaper-repair-progress";
+      const progress = vi
+        .mocked(listen)
+        .mock.calls.find(([name]) => name === event)![1];
+      act(() =>
+        progress({ id: 1, event, payload: { completed: 0, total: 0 } }),
+      );
+      expect(screen.queryByRole("progressbar")).toBeNull();
+      act(() =>
+        progress({ id: 1, event, payload: { completed: 3, total: 16 } }),
+      );
+      expect(screen.getByRole("progressbar")).toHaveAttribute(
+        "aria-valuetext",
+        "修复中 3/16",
+      );
+      expect(screen.getByText("3/16")).toBeVisible();
+      await act(async () =>
+        finish({ ...unchanged, images_recovered: 16, duplicates_removed: 1 }),
+      );
+      expect(screen.queryByRole("progressbar")).toBeNull();
+      expect(
+        screen.getByText("已恢复 16 张 · 已移除 1 张重复图片"),
+      ).toHaveAttribute("role", "status");
+      expect(invoke).toHaveBeenCalledWith("get_wallpaper_data_stats");
+      expect(mockUpdateSettings).not.toHaveBeenCalled();
+      expect(repair).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "显示壁纸统计" }));
+      expect(screen.getByText(/3 张壁纸 ·/)).toBeInTheDocument();
+    });
+
+    it("reports incomplete repairs and allows a second check", async () => {
+      const repair = vi
+        .fn()
+        .mockResolvedValueOnce({
+          images_recovered: 2,
+          duplicates_removed: 3,
+          unresolved: 4,
+          images_failed: 1,
+        })
+        .mockResolvedValueOnce(unchanged);
+      mockInvokeWith((cmd) =>
+        cmd === "repair_wallpapers" ? repair() : undefined,
+      );
+      renderWithTheme(<Settings onClose={mockOnClose} />);
+      const button = await screen.findByRole("button", { name: "修复" });
+      fireEvent.click(button);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "已恢复 2 张 · 已移除 3 张重复图片 · 保留 4 个未处理文件 · 1 张恢复失败，可重试",
+      );
+      fireEvent.click(button);
+      expect(await screen.findByText("无需修复")).toHaveAttribute(
+        "role",
+        "status",
+      );
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(repair).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["CORRUPT_INDEX", "图库索引已损坏，无法修复"],
+      ["UNSUPPORTED_INDEX", "暂不支持此图库索引版本"],
+      ["REPAIR_IN_PROGRESS", "图库正在修复，请稍后重试"],
+      ["DIRECTORY_CHANGED", "图库目录已更改，请重试"],
+      [new Error("I/O failed"), "修复失败，请重试"],
+    ])("shows a concise error for %s", async (error, message) => {
+      mockInvokeWith((cmd) => {
+        if (cmd === "repair_wallpapers") return Promise.reject(error);
+      });
+      renderWithTheme(<Settings onClose={mockOnClose} />);
+      const button = await screen.findByRole("button", { name: "修复" });
+      fireEvent.click(button);
+      expect(await screen.findByRole("alert")).toHaveTextContent(message);
+      expect(button).toBeEnabled();
+      expect(screen.getByRole("button", { name: "更改" })).toBeEnabled();
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
+
+    it("waits for a directory change before allowing repair", async () => {
+      let saved!: () => void;
+      mockUpdateSettings.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            saved = resolve;
+          }),
+      );
+      vi.mocked(dialog.open).mockResolvedValueOnce("/new/path");
+      renderWithTheme(<Settings onClose={mockOnClose} />);
+      const repair = await screen.findByRole("button", { name: "修复" });
+      fireEvent.click(screen.getByRole("button", { name: "更改" }));
+      await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledOnce());
+      expect(repair).toBeDisabled();
+      fireEvent.click(repair);
+      expect(invoke).not.toHaveBeenCalledWith("repair_wallpapers");
+      await act(async () => saved());
+      expect(repair).toBeEnabled();
+    });
+  });
+
   // ─── 数据导入 ───
 
   it("should render import action in data section", async () => {
@@ -777,6 +915,8 @@ describe("Settings", () => {
     fireEvent.click(importButton);
     expect(importButton).toHaveAttribute("aria-busy", "true");
     expect(exportButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "修复" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "更改" })).toBeDisabled();
     fireEvent.click(exportButton);
     expect(dialog.open).toHaveBeenCalledOnce();
     await act(async () => finish(null));

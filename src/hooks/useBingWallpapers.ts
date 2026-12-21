@@ -10,6 +10,8 @@ import {
 } from "../types";
 import { createSafeUnlisten } from "../utils/eventListener";
 
+type WallpaperUpdate = { reloadOnly: boolean } | null;
+
 /**
  * 必应壁纸 Hook（扩展版）
  * 说明：
@@ -36,7 +38,11 @@ export function useBingWallpapers() {
    * @param showLoading 是否显示加载状态，默认 false 避免不必要的闪烁
    */
   const fetchLocalWallpapers = useCallback(
-    async (showLoading = false, resetLibrary = false) => {
+    async (
+      showLoading = false,
+      resetLibrary = false,
+      update?: WallpaperUpdate,
+    ) => {
       const request = ++latestRequest.current;
       if (resetLibrary) {
         setLocalWallpapers([]);
@@ -48,7 +54,13 @@ export function useBingWallpapers() {
       setError(null);
       try {
         const [wallpapersRaw, directory] = await Promise.all([
-          invoke<LocalWallpaperRaw[]>("get_local_wallpapers"),
+          // A repair has already tried the missing files. Do not enqueue
+          // the failed downloads again when reading its results.
+          update?.reloadOnly
+            ? invoke<LocalWallpaperRaw[]>("get_local_wallpapers", {
+                enqueueMissing: false,
+              })
+            : invoke<LocalWallpaperRaw[]>("get_local_wallpapers"),
           invoke<string>("get_wallpaper_directory"),
         ]);
         // 目录或市场切换后，忽略旧请求，避免把新文件名与旧目录混用。
@@ -187,11 +199,14 @@ export function useBingWallpapers() {
       try {
         if (!mounted) return;
 
-        const unlistenFn = await listen("wallpaper-updated", () => {
-          // 使用 ref 来获取最新的函数，避免闭包陷阱
-          fetchLocalWallpapersRef.current(false);
-          pollStatusRef.current();
-        });
+        const unlistenFn = await listen<WallpaperUpdate>(
+          "wallpaper-updated",
+          ({ payload }) => {
+            // 使用 ref 来获取最新的函数，避免闭包陷阱
+            fetchLocalWallpapersRef.current(false, false, payload);
+            pollStatusRef.current();
+          },
+        );
 
         // Wrap unlisten to make it safe (handles React StrictMode double-mount)
         const safeUnlisten = createSafeUnlisten(unlistenFn);

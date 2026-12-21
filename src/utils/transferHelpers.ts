@@ -1,3 +1,5 @@
+import type { TranslationKey } from "../i18n/translations";
+
 export type TransferResult = {
   metadata_new: number;
   metadata_updated: number;
@@ -9,6 +11,67 @@ export type TransferResult = {
 };
 
 export type TransferMessage = { type: "success" | "error"; text: string };
+
+export type RepairResult = {
+  images_recovered: number;
+  duplicates_removed: number;
+  unresolved: number;
+  images_failed: number;
+};
+
+export type RepairProgress = { completed: number; total: number };
+
+export type LibraryReport =
+  | TransferMessage
+  | RepairResult
+  | { repairError: unknown };
+
+function repairErrorKey(error: unknown): TranslationKey {
+  switch (error instanceof Error ? error.message : String(error)) {
+    case "CORRUPT_INDEX":
+      return "repairCorruptIndex";
+    case "UNSUPPORTED_INDEX":
+      return "repairUnsupportedIndex";
+    case "REPAIR_IN_PROGRESS":
+      return "repairAlreadyRunning";
+    case "DIRECTORY_CHANGED":
+      return "repairDirectoryChanged";
+    default:
+      return "repairError";
+  }
+}
+
+// Format repair results when shown so changing languages during a long repair
+// also updates the final feedback.
+export function libraryMessage(
+  report: LibraryReport | null,
+  t: (key: TranslationKey) => string,
+): TransferMessage | null {
+  if (!report || "text" in report) return report;
+  if ("repairError" in report)
+    return { type: "error", text: t(repairErrorKey(report.repairError)) };
+
+  const { images_recovered, duplicates_removed, unresolved, images_failed } =
+    report;
+  const parts: string[] = [];
+  const add = (count: number, key: TranslationKey) => {
+    if (count) parts.push(t(key).replace("{count}", String(count)));
+  };
+  add(images_recovered, "repairRecovered");
+  add(
+    duplicates_removed,
+    duplicates_removed === 1 ? "repairRemovedOne" : "repairRemoved",
+  );
+  add(
+    unresolved,
+    unresolved === 1 ? "repairUnresolvedOne" : "repairUnresolved",
+  );
+  add(images_failed, "repairFailedImages");
+  return {
+    type: unresolved || images_failed ? "error" : "success",
+    text: parts.join(" · ") || t("repairClean"),
+  };
+}
 
 export type TransferTranslations = {
   selectDirectory: string;

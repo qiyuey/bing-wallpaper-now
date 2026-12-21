@@ -116,6 +116,25 @@ export const translations = {
     exportSameDirectory: "不能导出到当前壁纸目录",
     exportNoData: "当前没有可导出的数据",
 
+    // 图库修复
+    repairAction: "修复",
+    repairInProgress: "修复中…",
+    repairProgress: "修复中 {completed}/{total}",
+    repairHint:
+      "自动核对当前图库，移除重复图片。恢复缺失的壁纸可能需要联网。无法确认归属的原图会保留。",
+    repairClean: "无需修复",
+    repairRecovered: "已恢复 {count} 张",
+    repairRemovedOne: "已移除 1 张重复图片",
+    repairRemoved: "已移除 {count} 张重复图片",
+    repairUnresolvedOne: "保留 1 个未处理文件",
+    repairUnresolved: "保留 {count} 个未处理文件",
+    repairFailedImages: "{count} 张恢复失败，可重试",
+    repairCorruptIndex: "图库索引已损坏，无法修复",
+    repairUnsupportedIndex: "暂不支持此图库索引版本",
+    repairAlreadyRunning: "图库正在修复，请稍后重试",
+    repairDirectoryChanged: "图库目录已更改，请重试",
+    repairError: "修复失败，请重试",
+
     // 关于
     about: "关于",
     aboutTitle: "Bing Wallpaper Now",
@@ -230,7 +249,7 @@ export const translations = {
     marketMismatchWarning:
       "You chose {requestedMkt}. Bing returned {actualMkt} wallpapers.",
     saveDirectory: "Save Directory",
-    dataActions: "Data Management",
+    dataActions: "Library",
     dataStatsSummary: "{count} wallpapers · {range}",
     dataStatsSummaryOne: "1 wallpaper · {range}",
     dataStatsEmpty: "0 wallpapers",
@@ -277,6 +296,25 @@ export const translations = {
     exportError: "Export failed",
     exportSameDirectory: "Cannot export to the current wallpaper directory",
     exportNoData: "No data available to export",
+
+    // Library repair
+    repairAction: "Repair",
+    repairInProgress: "Repairing…",
+    repairProgress: "Repairing {completed}/{total}",
+    repairHint:
+      "Check this library and remove duplicates. Restoring missing wallpapers may require internet access. Unidentified originals are kept.",
+    repairClean: "No repairs needed",
+    repairRecovered: "{count} recovered",
+    repairRemovedOne: "1 duplicate removed",
+    repairRemoved: "{count} duplicates removed",
+    repairUnresolvedOne: "1 file left untouched",
+    repairUnresolved: "{count} files left untouched",
+    repairFailedImages: "{count} failed to recover. Try again.",
+    repairCorruptIndex: "Cannot repair a damaged library index.",
+    repairUnsupportedIndex: "This library index version is unsupported.",
+    repairAlreadyRunning: "Repair in progress. Try again later.",
+    repairDirectoryChanged: "The library folder changed. Try again.",
+    repairError: "Repair failed. Try again.",
 
     // 关于
     about: "About",

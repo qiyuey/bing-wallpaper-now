@@ -232,6 +232,111 @@ test("retries an unsuccessful notification preview without changing preferences"
   expect(await argsFor(page, "update_settings")).toHaveLength(0);
 });
 
+test("repairs a missing wallpaper in the background and restores the preview", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 520, height: 580 });
+  await installTauriMock(page, {
+    missingImages: [alpine],
+    hold: "repair_wallpapers",
+  });
+  await page.goto("/");
+  const preview = page.getByRole("button", {
+    name: /Preview wallpaper .*Alpine/,
+    includeHidden: true,
+  });
+  await expect(preview).toBeDisabled();
+  await emitTauriEvent(page, "image-download-failed", alpine);
+  await expect(
+    page.getByRole("button", { name: "Retry", exact: true }),
+  ).toBeEnabled();
+  const settings = page.getByRole("button", { name: "Settings" });
+  await settings.click();
+  const dialog = page.getByRole("dialog");
+  const repair = dialog.getByRole("button", { name: "Repair", exact: true });
+  await expect(repair).toHaveAccessibleDescription(
+    /Check this library.*internet access.*originals are kept/,
+  );
+  const buttons = dialog.getByRole("button", {
+    name: /^(Import|Export|Repair)$/,
+  });
+  const layout = await buttons.evaluateAll((elements) =>
+    elements.map((el) => ({
+      top: el.getBoundingClientRect().top,
+      width: el.clientWidth,
+    })),
+  );
+  expect(layout).toHaveLength(3);
+  expect(layout[0]).toEqual(layout[1]);
+  expect(layout[1]).toEqual(layout[2]);
+  await repair.click();
+  const busy = dialog.getByRole("button", { name: "Repairing…" });
+  await expect(busy).toBeDisabled();
+  await expect(busy).toHaveAttribute("aria-busy", "true");
+  expect(await busy.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await emitTauriEvent(page, "wallpaper-repair-progress", {
+    completed: 0,
+    total: 1,
+  });
+  const progress = dialog.getByRole("progressbar");
+  await expect(progress).toHaveAttribute("aria-valuetext", "Repairing 0/1");
+  await expect(dialog.getByText("0/1")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await settings.click();
+  await expect(progress).toHaveAttribute("aria-valuetext", "Repairing 0/1");
+  await expect(busy).toBeDisabled();
+  for (const name of ["Import", "Export", "Change"]) {
+    await expect(
+      dialog.getByRole("button", { name, exact: true }),
+    ).toBeDisabled();
+  }
+  await expect(dialog.getByLabel("Wallpaper Market")).toBeDisabled();
+  await finishTauriCommand(page);
+  await expect(dialog.getByText("1 recovered")).toHaveAttribute(
+    "role",
+    "status",
+  );
+  await expect(progress).toHaveCount(0);
+  await expect(repair).toBeEnabled();
+  await dialog
+    .getByRole("button", { name: "Show wallpaper statistics" })
+    .click();
+  await expect(dialog.getByText("2 wallpapers")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(preview).toBeEnabled();
+  await preview.click();
+  await expect(dialog.getByRole("img")).toHaveJSProperty("naturalWidth", 1200);
+  expect(await argsFor(page, "repair_wallpapers")).toHaveLength(1);
+  expect((await argsFor(page, "get_local_wallpapers")).at(-1)).toEqual({
+    enqueueMissing: false,
+  });
+  expect(await argsFor(page, "plugin:dialog|open")).toHaveLength(0);
+  expect(await argsFor(page, "set_desktop_wallpaper")).toHaveLength(0);
+  expect(await argsFor(page, "update_settings")).toHaveLength(0);
+});
+
+test("reports the repair error inline and lets the user retry", async ({
+  page,
+}) => {
+  await installTauriMock(page, {
+    failOnce: { repair_wallpapers: "CORRUPT_INDEX" },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  const dialog = page.getByRole("dialog");
+  const repair = dialog.getByRole("button", { name: "Repair", exact: true });
+  await repair.click();
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "Cannot repair a damaged library index.",
+  );
+  await repair.click();
+  await expect(dialog.getByText("No repairs needed")).toBeVisible();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  expect(await argsFor(page, "repair_wallpapers")).toHaveLength(2);
+});
+
 test("imports into the live gallery and flags partially copied exports", async ({
   page,
 }) => {
@@ -263,6 +368,9 @@ test("imports into the live gallery and flags partially copied exports", async (
   await expect(dialog.getByText(/2 wallpapers/)).toBeVisible();
   await dialog.getByRole("button", { name: "Export", exact: true }).click();
   await expect(importButton).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Repair", exact: true }),
+  ).toBeDisabled();
   await finishTauriCommand(page);
   await expect(dialog.getByRole("alert")).toContainText("1 failed to copy");
   await expect(importButton).toBeEnabled();

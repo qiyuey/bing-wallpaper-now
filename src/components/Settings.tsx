@@ -11,10 +11,13 @@ import { useI18n } from "../i18n/I18nContext";
 import { showSystemNotification } from "../utils/notification";
 import {
   TransferResult,
-  TransferMessage,
+  LibraryReport,
+  RepairProgress,
+  RepairResult,
   TransferTranslations,
   buildTransferMessage,
   buildTransferErrorMessage,
+  libraryMessage,
 } from "../utils/transferHelpers";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -116,7 +119,60 @@ function NotificationPreview() {
   );
 }
 
-export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
+type LibraryAction = "repair" | "import" | "export" | "source";
+
+// Keep the operation alive when the dialog closes. Reopening it should still
+// show progress and prevent a second operation from touching the same files.
+function useLibraryActions() {
+  const [pending, setPending] = useState<LibraryAction | null>(null);
+  const [report, setReport] = useState<LibraryReport | null>(null);
+  const [progress, setProgress] = useState<RepairProgress | null>(null);
+  const dismiss = () => setReport(null);
+  const run = async (
+    action: LibraryAction,
+    work: () => Promise<LibraryReport | void>,
+  ) => {
+    if (pending) return;
+    setPending(action);
+    dismiss();
+    let stop: (() => void) | undefined;
+    try {
+      if (action === "repair") {
+        stop = await listen<RepairProgress>(
+          EVENTS.WALLPAPER_REPAIR_PROGRESS,
+          ({ payload }) => {
+            setProgress(payload.total > 0 ? payload : null);
+          },
+        ).catch((error) => {
+          console.warn("Could not listen for repair progress:", error);
+          return undefined;
+        });
+      }
+      const result = await work();
+      if (result) setReport(result);
+    } finally {
+      setPending(null);
+      setProgress(null);
+      stop?.();
+    }
+  };
+  return { pending, report, progress, dismiss, run };
+}
+
+export function Settings({
+  visible = true,
+  ...props
+}: SettingsProps & { visible?: boolean }) {
+  const library = useLibraryActions();
+  return visible ? <SettingsDialog {...props} library={library} /> : null;
+}
+
+function SettingsDialog({
+  onClose,
+  version,
+  onLibraryChange,
+  library,
+}: SettingsProps & { library: ReturnType<typeof useLibraryActions> }) {
   const { settings, loading, updateSettings, getDefaultDirectory } =
     useSettings();
   const { applyThemeToUI } = useTheme();
@@ -129,9 +185,8 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
   // 下次重新打开 Settings 会重新 pull，如果仍然 mismatch 则重新显示
   const [dismissed, setDismissed] = useState(false);
 
-  const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
-  const [transferMessage, setTransferMessage] =
-    useState<TransferMessage | null>(null);
+  const busy = loading || library.pending !== null;
+  const transferMessage = libraryMessage(library.report, t);
   const marketRef = useRef<HTMLSelectElement>(null);
   const marketHintId = useId();
   const notificationId = useId();
@@ -269,7 +324,6 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
       }
       // 后台调度器负责同步，前端切换到当前市场和目录的本地缓存。
       if (field === "save_directory" || field === "mkt") {
-        setTransferMessage(null);
         onLibraryChange?.();
         await Promise.all([fetchWallpaperDataStats(), fetchMarketStatus()]);
       }
@@ -320,10 +374,7 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
   const handleTransfer = async (
     action: "import" | "export",
     translations: TransferTranslations,
-  ) => {
-    if (transfer) return;
-    setTransfer(action);
-    setTransferMessage(null);
+  ): Promise<LibraryReport | void> => {
     try {
       const selected = await open({
         directory: true,
@@ -346,16 +397,22 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
         t("warningSeparator"),
       );
       // A partially copied archive needs attention even if the command resolved.
-      setTransferMessage(
-        result.images_failed || result.metadata_skipped
-          ? { ...message, type: "error" }
-          : message,
-      );
       if (action === "import") await fetchWallpaperDataStats();
+      return result.images_failed || result.metadata_skipped
+        ? { ...message, type: "error" }
+        : message;
     } catch (err) {
-      setTransferMessage(buildTransferErrorMessage(err, translations));
-    } finally {
-      setTransfer(null);
+      return buildTransferErrorMessage(err, translations);
+    }
+  };
+
+  const handleRepair = async (): Promise<LibraryReport> => {
+    try {
+      const result = await invoke<RepairResult>("repair_wallpapers");
+      await fetchWallpaperDataStats();
+      return result;
+    } catch (repairError) {
+      return { repairError };
     }
   };
 
@@ -384,6 +441,12 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
       noData: t("exportNoData"),
       error: t("exportError"),
     });
+
+  const libraryButtons = [
+    { action: "import", title: t("importSelectDirectory"), run: handleImport },
+    { action: "export", title: t("exportSelectDirectory"), run: handleExport },
+    { action: "repair", title: t("repairHint"), run: handleRepair },
+  ] as const;
 
   const dataStatsText = (() => {
     if (wallpaperDataStatsError) {
@@ -421,7 +484,11 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
     <Modal
       title={t("settingsTitle")}
       subtitle={version && <span className={styles.version}>v{version}</span>}
-      onClose={onClose}
+      closeDisabled={library.pending === "source"}
+      onClose={() => {
+        library.dismiss();
+        onClose();
+      }}
     >
       {loading && !settings ? (
         <div className={modalStyles.loading}>{t("settingsLoading")}</div>
@@ -520,7 +587,12 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
                     aria-label={t("market")}
                     aria-describedby={marketHintId}
                     ref={marketRef}
-                    onChange={(e) => handleChange("mkt", e.target.value)}
+                    disabled={busy}
+                    onChange={(e) =>
+                      library.run("source", () =>
+                        handleChange("mkt", e.target.value),
+                      )
+                    }
                   >
                     {marketGroups.map((group) => (
                       <optgroup
@@ -569,7 +641,12 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
                   {settings?.save_directory &&
                     settings.save_directory !== defaultDir && (
                       <button
-                        onClick={() => handleChange("save_directory", null)}
+                        onClick={() =>
+                          library.run("source", () =>
+                            handleChange("save_directory", null),
+                          )
+                        }
+                        disabled={busy}
                         className={cn(
                           btnStyles.btn,
                           btnStyles.btnLink,
@@ -594,7 +671,8 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
                     {t("openAction")}
                   </button>
                   <button
-                    onClick={handleSelectFolder}
+                    onClick={() => library.run("source", handleSelectFolder)}
+                    disabled={busy}
                     className={cn(
                       btnStyles.btn,
                       btnStyles.btnSecondary,
@@ -623,43 +701,46 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
               <div className={styles.settingRow}>
                 <span className={styles.label}>{t("dataActions")}</span>
                 <div className={styles.inlineActions}>
-                  <button
-                    onClick={handleImport}
-                    className={cn(
-                      btnStyles.btn,
-                      btnStyles.btnSecondary,
-                      btnStyles.btnSmall,
-                      styles.controlButton,
-                    )}
-                    type="button"
-                    title={t("importSelectDirectory")}
-                    disabled={transfer !== null}
-                    aria-busy={transfer === "import"}
-                  >
-                    {transfer === "import"
-                      ? t("importInProgress")
-                      : t("importAction")}
-                  </button>
-                  <button
-                    onClick={handleExport}
-                    className={cn(
-                      btnStyles.btn,
-                      btnStyles.btnSecondary,
-                      btnStyles.btnSmall,
-                      styles.controlButton,
-                    )}
-                    type="button"
-                    title={t("exportSelectDirectory")}
-                    disabled={transfer !== null}
-                    aria-busy={transfer === "export"}
-                  >
-                    {transfer === "export"
-                      ? t("exportInProgress")
-                      : t("exportAction")}
-                  </button>
+                  {libraryButtons.map(({ action, title, run }) => (
+                    <button
+                      key={action}
+                      type="button"
+                      title={title}
+                      className={cn(
+                        btnStyles.btn,
+                        btnStyles.btnSecondary,
+                        btnStyles.btnSmall,
+                        styles.controlButton,
+                      )}
+                      disabled={busy}
+                      aria-busy={library.pending === action}
+                      onClick={() => library.run(action, run)}
+                    >
+                      {library.pending === action
+                        ? t(`${action}InProgress`)
+                        : t(`${action}Action`)}
+                    </button>
+                  ))}
                 </div>
               </div>
-              {transferMessage ? (
+              {library.progress ? (
+                <div className={cn(styles.dirInfo, styles.repairProgress)}>
+                  <progress
+                    aria-label={t("repairAction")}
+                    value={library.progress.completed}
+                    max={library.progress.total}
+                    aria-valuetext={t("repairProgress")
+                      .replace(
+                        "{completed}",
+                        String(library.progress.completed),
+                      )
+                      .replace("{total}", String(library.progress.total))}
+                  />
+                  <span aria-hidden="true">
+                    {library.progress.completed}/{library.progress.total}
+                  </span>
+                </div>
+              ) : transferMessage ? (
                 <div className={cn(styles.dirInfo, styles.transferResult)}>
                   <span
                     role={transferMessage.type === "error" ? "alert" : "status"}
@@ -671,7 +752,7 @@ export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
                   <button
                     type="button"
                     className={styles.btnDismiss}
-                    onClick={() => setTransferMessage(null)}
+                    onClick={library.dismiss}
                     aria-label={t("showDataStats")}
                   >
                     ×

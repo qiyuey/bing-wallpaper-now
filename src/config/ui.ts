@@ -55,4 +55,5 @@ export const EVENTS = {
   TRAY_CHECK_UPDATES: "tray-check-updates",
   /** mkt 状态变化（mismatch 边沿触发：false→true / true→false） */
   MKT_STATUS_CHANGED: "mkt-status-changed",
+  WALLPAPER_REPAIR_PROGRESS: "wallpaper-repair-progress",
 } as const;

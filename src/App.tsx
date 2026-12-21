@@ -296,13 +296,12 @@ function App() {
         />
       </main>
 
-      {showSettings && (
-        <Settings
-          onClose={() => setShowSettings(false)}
-          version={version}
-          onLibraryChange={handleLibraryChange}
-        />
-      )}
+      <Settings
+        visible={showSettings}
+        onClose={() => setShowSettings(false)}
+        version={version}
+        onLibraryChange={handleLibraryChange}
+      />
 
       {showAbout && (
         <About onClose={() => setShowAbout(false)} version={version} />

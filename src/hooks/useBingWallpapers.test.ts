@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useBingWallpapers } from "./useBingWallpapers";
 import { LocalWallpaperRaw } from "../types";
 
@@ -54,6 +55,28 @@ describe("useBingWallpapers", () => {
       },
     ]);
     expect(result.current.error).toBeNull();
+  });
+
+  it("suppresses automatic downloads only for the listing following a repair", async () => {
+    const { result } = renderHook(() => useBingWallpapers());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const event = "wallpaper-updated";
+    const update = vi
+      .mocked(listen)
+      .mock.calls.find(([name]) => name === event)![1];
+    vi.mocked(invoke).mockClear();
+    await act(async () =>
+      update({ event, id: 1, payload: { reloadOnly: true } }),
+    );
+    await act(async () => update({ event, id: 1, payload: null }));
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([cmd]) => cmd === "get_local_wallpapers"),
+    ).toEqual([
+      ["get_local_wallpapers", { enqueueMissing: false }],
+      ["get_local_wallpapers"],
+    ]);
   });
 
   it("should handle fetch errors", async () => {
