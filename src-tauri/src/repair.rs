@@ -87,7 +87,8 @@ fn commit_image(temp: tempfile::TempPath, target: &Path, invalid: bool) -> Resul
             ensure!(left[..len] == right[..len], "原文件与下载内容不符");
         }
     }
-    // 保持源句柄至提交前，不能覆盖扫描或比对期间用户换入的新文件。
+    // Windows 的文件替换要求先关闭读取句柄。关闭后再次核对文件，不能按旧状态提交。
+    drop(source);
     let current = target.symlink_metadata()?;
     ensure!(
         current.is_file()
