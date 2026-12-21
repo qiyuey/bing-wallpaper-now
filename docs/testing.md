@@ -68,6 +68,11 @@ cover representative combinations of English, Chinese, light and dark themes
 at 520×580, 980×720 and 1280×800. The visual project uses UTC, reduced motion
 and a fixed displayed version. More than 50 changed pixels fail the comparison.
 
+The hosted `xcode-27` image renders Chinese glyph spacing and transparency
+differently from a local Mac. The workflow selects reviewed variants in the
+`xcode-27/` snapshot subfolder with `BWN_VISUAL_PROFILE=xcode-27`. Unaffected
+views share the default reference. The pixel threshold is identical for both.
+
 Review expected, actual and diff images before accepting a design change.
 Normal runs never write baselines. Regenerate only the intended cases on the
 reference platform, then review the changed PNG files under
@@ -76,6 +81,7 @@ reference platform, then review the changed PNG files under
 ```bash
 npm run test:e2e:visual:update -- --grep "gallery controls"
 npm run test:e2e:visual
+gh workflow run regression.yml -f visual_only=true
 ```
 
 ### Native regression

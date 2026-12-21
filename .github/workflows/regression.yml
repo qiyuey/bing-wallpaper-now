@@ -2,6 +2,11 @@ name: Desktop regression
 
 on:
   workflow_dispatch:
+    inputs:
+      visual_only:
+        description: Run only the visual comparisons
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * *"
   workflow_call:
@@ -26,6 +31,8 @@ jobs:
       - run: npm ci
       - run: npm run test:e2e:web:install
       - run: npm run test:e2e:visual -- --retries=0
+        env:
+          BWN_VISUAL_PROFILE: xcode-27
       - name: Upload visual differences and traces
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -39,7 +46,7 @@ jobs:
 
   live-bing:
     name: Live Bing archive and image
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && !inputs.visual_only
     runs-on: xcode-27
     timeout-minutes: 20
     env:
@@ -56,7 +63,7 @@ jobs:
 
   native:
     name: Native startup and migration (${{ matrix.runner }})
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.visual_only
     strategy:
       fail-fast: false
       matrix:

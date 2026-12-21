@@ -1,9 +1,20 @@
+import { existsSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { translations } from "../../src/i18n/translations";
 import { emitTauriEvent, installTauriMock } from "./tauri-mock";
 
 // Render the app's reduced-motion layout before Chromium composites the dialogs.
 test.use({ reducedMotion: "reduce" });
+
+// The hosted image has different CJK glyph advances and transparency settings.
+// Select a reviewed reference before comparison. Unaffected views share one PNG.
+async function compareScreen(page: Page, name: string) {
+  const runner = ["xcode-27", name];
+  const useRunner =
+    process.env.BWN_VISUAL_PROFILE === "xcode-27" &&
+    existsSync(test.info().snapshotPath(...runner));
+  await expect(page).toHaveScreenshot(useRunner ? runner : name);
+}
 
 const windows = {
   minimum: { width: 520, height: 580 },
@@ -45,12 +56,10 @@ test("empty gallery and pending refresh at the minimum width", async ({
   const main = page.getByRole("main");
   const refresh = main.getByRole("button", { name: "更新壁纸" });
   await expect(refresh).toBeEnabled();
-  await expect(page).toHaveScreenshot("gallery-empty-minimum-zh-CN-light.png");
+  await compareScreen(page, "gallery-empty-minimum-zh-CN-light.png");
   await refresh.click();
   await expect(main.getByRole("status")).toHaveText("加载中...");
-  await expect(page).toHaveScreenshot(
-    "gallery-loading-minimum-zh-CN-light.png",
-  );
+  await compareScreen(page, "gallery-loading-minimum-zh-CN-light.png");
 });
 
 test("failed download beside a usable wallpaper", async ({ page }) => {
@@ -68,7 +77,7 @@ test("failed download beside a usable wallpaper", async ({ page }) => {
   );
   await emitTauriEvent(page, "image-download-failed", missing);
   await expect(page.getByRole("button", { name: "Retry" })).toBeEnabled();
-  await expect(page).toHaveScreenshot("gallery-error-default-en-US-dark.png");
+  await compareScreen(page, "gallery-error-default-en-US-dark.png");
 });
 
 for (const [size, language, theme] of [
@@ -86,9 +95,7 @@ for (const [size, language, theme] of [
       await expect(page.getByText(labels.currentWallpaper)).toBeVisible();
     }
     await apply.first().hover();
-    await expect(page).toHaveScreenshot(
-      `gallery-${size}-${language}-${theme}.png`,
-    );
+    await compareScreen(page, `gallery-${size}-${language}-${theme}.png`);
   });
 }
 
@@ -136,13 +143,13 @@ test("settings after sending a notification at the minimum width", async ({
   await expect(
     dialog.getByRole("button", { name: labels.testWallpaperNotificationSent }),
   ).toBeVisible();
-  await expect(page).toHaveScreenshot("settings-sent-minimum-en-US-dark.png");
+  await compareScreen(page, "settings-sent-minimum-en-US-dark.png");
 });
 
 test("settings with persisted market and storage details", async ({ page }) => {
   const { dialog } = await openSettings(page, "default", "zh-CN", "light");
   await expect(dialog.getByText("2 张壁纸")).toBeVisible();
-  await expect(page).toHaveScreenshot("settings-default-zh-CN-light.png");
+  await compareScreen(page, "settings-default-zh-CN-light.png");
 });
 
 for (const [size, language, theme] of [
@@ -162,9 +169,7 @@ for (const [size, language, theme] of [
       await dialog.getByRole("button", { name: labels.setWallpaper }).click();
       await expect(dialog.getByText(labels.currentWallpaper)).toBeVisible();
     }
-    await expect(page).toHaveScreenshot(
-      `preview-${size}-${language}-${theme}.png`,
-    );
+    await compareScreen(page, `preview-${size}-${language}-${theme}.png`);
   });
 }
 
@@ -180,8 +185,6 @@ for (const [size, language, theme] of [
     await expect(
       page.getByRole("dialog", { name: labels.updateAvailable }),
     ).toBeVisible();
-    await expect(page).toHaveScreenshot(
-      `update-${size}-${language}-${theme}.png`,
-    );
+    await compareScreen(page, `update-${size}-${language}-${theme}.png`);
   });
 }
