@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useId, useRef } from "react";
 import {
   AppSettings,
   MarketStatus,
@@ -19,10 +19,11 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { createSafeUnlisten } from "../utils/eventListener";
+import { getSmallIconProps } from "../config/icons";
 import { EVENTS } from "../config/ui";
 import { cn } from "../utils/cn";
+import { Modal } from "./Modal";
 import { SegmentedControl } from "./SegmentedControl";
 import styles from "./Settings.module.css";
 import modalStyles from "../styles/modal.module.css";
@@ -31,7 +32,7 @@ import btnStyles from "../styles/buttons.module.css";
 interface SettingsProps {
   onClose: () => void;
   version?: string;
-  onLanguageChange?: () => void;
+  onLibraryChange?: () => void;
 }
 
 function formatEndDate(value: string | null): string | null {
@@ -43,11 +44,79 @@ function formatEndDate(value: string | null): string | null {
   return `${match[1]}.${match[2]}.${match[3]}`;
 }
 
-export function Settings({
-  onClose,
-  version,
-  onLanguageChange,
-}: SettingsProps) {
+function NotificationPreview() {
+  const { t } = useI18n();
+  const [state, setState] = useState<
+    "idle" | "pending" | "sent" | { error: string }
+  >("idle");
+  const sent = state === "sent";
+  const disabled = state === "pending" || sent;
+  const error =
+    typeof state === "object"
+      ? `${t("testWallpaperNotificationError")} ${state.error}`.trim()
+      : undefined;
+
+  useEffect(() => {
+    if (!sent) return;
+    const timer = window.setTimeout(() => setState("idle"), 2500);
+    return () => window.clearTimeout(timer);
+  }, [sent]);
+
+  const send = async () => {
+    if (disabled) return;
+    setState("pending");
+    try {
+      await invoke("send_test_wallpaper_notification");
+      setState("sent");
+    } catch (err) {
+      setState({ error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const label = sent
+    ? t("testWallpaperNotificationSent")
+    : state === "pending"
+      ? t("testingWallpaperNotification")
+      : error
+        ? t("retryWallpaperNotification")
+        : t("testWallpaperNotification");
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={send}
+        className={cn(
+          btnStyles.btn,
+          btnStyles.btnLink,
+          btnStyles.btnSmall,
+          styles.inlineLinkButton,
+        )}
+        disabled={disabled}
+        title={error}
+      >
+        {sent && (
+          <svg
+            {...getSmallIconProps()}
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="m3 8 3 3 7-7" />
+          </svg>
+        )}
+        {label}
+      </button>
+      <span role="status" className={styles.notificationFeedback}>
+        {error ?? (sent ? label : "")}
+      </span>
+    </>
+  );
+}
+
+export function Settings({ onClose, version, onLibraryChange }: SettingsProps) {
   const { settings, loading, updateSettings, getDefaultDirectory } =
     useSettings();
   const { applyThemeToUI } = useTheme();
@@ -60,19 +129,12 @@ export function Settings({
   // 下次重新打开 Settings 会重新 pull，如果仍然 mismatch 则重新显示
   const [dismissed, setDismissed] = useState(false);
 
-  const [importing, setImporting] = useState(false);
-  const [importMessage, setImportMessage] = useState<TransferMessage | null>(
-    null,
-  );
-
-  const [exporting, setExporting] = useState(false);
-  const [testingNotification, setTestingNotification] = useState(false);
-  const [notificationTestError, setNotificationTestError] = useState<
-    string | null
-  >(null);
-  const [exportMessage, setExportMessage] = useState<TransferMessage | null>(
-    null,
-  );
+  const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
+  const [transferMessage, setTransferMessage] =
+    useState<TransferMessage | null>(null);
+  const marketRef = useRef<HTMLSelectElement>(null);
+  const marketHintId = useId();
+  const notificationId = useId();
   const [wallpaperDataStats, setWallpaperDataStats] =
     useState<WallpaperDataStats | null>(null);
   const [wallpaperDataStatsError, setWallpaperDataStatsError] = useState(false);
@@ -202,15 +264,14 @@ export function Settings({
       if (field === "theme" && typeof value === "string") {
         applyThemeToUI(value as Theme);
       }
-      // 如果是语言变化，先同步 i18n context 再触发壁纸刷新
       if (field === "language" && typeof value === "string") {
         await setLanguage(value as "auto" | "zh-CN" | "en-US");
-        if (onLanguageChange) {
-          onLanguageChange();
-        }
       }
-      if (field === "save_directory") {
-        await fetchWallpaperDataStats();
+      // 后台调度器负责同步，前端切换到当前市场和目录的本地缓存。
+      if (field === "save_directory" || field === "mkt") {
+        setTransferMessage(null);
+        onLibraryChange?.();
+        await Promise.all([fetchWallpaperDataStats(), fetchMarketStatus()]);
       }
     } catch (err) {
       console.error("Update settings error:", err);
@@ -246,9 +307,7 @@ export function Settings({
 
   const handleOpenFolder = async () => {
     try {
-      const folderPath = await invoke<string>("get_wallpaper_directory");
-      await invoke("ensure_wallpaper_directory_exists");
-      await openPath(folderPath);
+      await invoke("open_wallpaper_directory");
     } catch (err) {
       console.error("Failed to open folder:", err);
       await showSystemNotification(
@@ -258,93 +317,73 @@ export function Settings({
     }
   };
 
-  const handleTestWallpaperNotification = async () => {
-    setTestingNotification(true);
-    setNotificationTestError(null);
-    try {
-      await invoke("send_test_wallpaper_notification");
-    } catch (err) {
-      console.error("Failed to test wallpaper notification:", err);
-      setNotificationTestError(String(err));
-    } finally {
-      setTestingNotification(false);
-    }
-  };
-
   const handleTransfer = async (
-    command: string,
-    paramKey: string,
+    action: "import" | "export",
     translations: TransferTranslations,
-    setMessage: (msg: TransferMessage | null) => void,
-    setLoading: (v: boolean) => void,
-    onSuccess?: () => Promise<void>,
   ) => {
-    setMessage(null);
-
+    if (transfer) return;
+    setTransfer(action);
+    setTransferMessage(null);
     try {
       const selected = await open({
         directory: true,
         multiple: false,
         title: translations.selectDirectory,
       });
-
       if (!selected || typeof selected !== "string") return;
 
-      setLoading(true);
-
-      const result = await invoke<TransferResult>(command, {
-        [paramKey]: selected,
-      });
-
-      setMessage(
-        buildTransferMessage(result, translations, t("warningSeparator")),
+      const result =
+        action === "import"
+          ? await invoke<TransferResult>("import_wallpapers", {
+              sourceDir: selected,
+            })
+          : await invoke<TransferResult>("export_wallpapers", {
+              targetDir: selected,
+            });
+      const message = buildTransferMessage(
+        result,
+        translations,
+        t("warningSeparator"),
       );
-      await onSuccess?.();
+      // A partially copied archive needs attention even if the command resolved.
+      setTransferMessage(
+        result.images_failed || result.metadata_skipped
+          ? { ...message, type: "error" }
+          : message,
+      );
+      if (action === "import") await fetchWallpaperDataStats();
     } catch (err) {
-      setMessage(buildTransferErrorMessage(err, translations));
+      setTransferMessage(buildTransferErrorMessage(err, translations));
     } finally {
-      setLoading(false);
+      setTransfer(null);
     }
   };
 
   const handleImport = () =>
-    handleTransfer(
-      "import_wallpapers",
-      "sourceDir",
-      {
-        selectDirectory: t("importSelectDirectory"),
-        success: t("importSuccess"),
-        alreadyUpToDate: t("importAlreadyUpToDate"),
-        metadataSkipped: t("importMetadataSkipped"),
-        imagesFailed: t("importImagesFailed"),
-        notDirectory: t("transferNotDirectory"),
-        sameDirectory: t("importSameDirectory"),
-        noData: t("importNoData"),
-        error: t("importError"),
-      },
-      setImportMessage,
-      setImporting,
-      fetchWallpaperDataStats,
-    );
+    handleTransfer("import", {
+      selectDirectory: t("importSelectDirectory"),
+      success: t("importSuccess"),
+      alreadyUpToDate: t("importAlreadyUpToDate"),
+      metadataSkipped: t("importMetadataSkipped"),
+      imagesFailed: t("importImagesFailed"),
+      notDirectory: t("transferNotDirectory"),
+      sameDirectory: t("importSameDirectory"),
+      noData: t("importNoData"),
+      error: t("importError"),
+    });
 
   const handleExport = () =>
-    handleTransfer(
-      "export_wallpapers",
-      "targetDir",
-      {
-        selectDirectory: t("exportSelectDirectory"),
-        success: t("exportSuccess"),
-        alreadyUpToDate: t("exportAlreadyUpToDate"),
-        metadataSkipped: t("exportMetadataSkipped"),
-        imagesFailed: t("exportImagesFailed"),
-        notDirectory: t("transferNotDirectory"),
-        sameDirectory: t("exportSameDirectory"),
-        noData: t("exportNoData"),
-        error: t("exportError"),
-      },
-      setExportMessage,
-      setExporting,
-    );
+    handleTransfer("export", {
+      selectDirectory: t("exportSelectDirectory"),
+      success: t("exportSuccess"),
+      alreadyUpToDate: t("exportAlreadyUpToDate"),
+      metadataSkipped: t("exportMetadataSkipped"),
+      imagesFailed: t("exportImagesFailed"),
+      notDirectory: t("transferNotDirectory"),
+      sameDirectory: t("exportSameDirectory"),
+      noData: t("exportNoData"),
+      error: t("exportError"),
+    });
 
   const dataStatsText = (() => {
     if (wallpaperDataStatsError) {
@@ -378,27 +417,19 @@ export function Settings({
       .replace("{range}", range ?? t("dataStatsUnknownRange"));
   })();
 
-  if (loading && !settings) {
-    return <div className={modalStyles.loading}>{t("settingsLoading")}</div>;
-  }
-
   return (
-    <div className={modalStyles.overlay}>
-      <div className={modalStyles.modal}>
-        <div className={modalStyles.header}>
-          <div className={modalStyles.headerLeft}>
-            <h2>{t("settingsTitle")}</h2>
-            {version && <span className={styles.version}>v{version}</span>}
-          </div>
-          <button onClick={onClose} className={btnStyles.btnClose}>
-            ×
-          </button>
-        </div>
-
-        <div className={modalStyles.body}>
+    <Modal
+      title={t("settingsTitle")}
+      subtitle={version && <span className={styles.version}>v{version}</span>}
+      onClose={onClose}
+    >
+      {loading && !settings ? (
+        <div className={modalStyles.loading}>{t("settingsLoading")}</div>
+      ) : (
+        <>
           <section className={styles.settingsGroup}>
             <h3 className={styles.groupTitle}>{t("settingsGroupGeneral")}</h3>
-            <div className={styles.settingRow}>
+            <label className={styles.settingRow}>
               <span className={styles.label}>{t("launchAtStartup")}</span>
               <input
                 className={styles.switch}
@@ -409,8 +440,8 @@ export function Settings({
                   handleChange("launch_at_startup", e.target.checked)
                 }
               />
-            </div>
-            <div className={styles.settingRow}>
+            </label>
+            <label className={styles.settingRow}>
               <span className={styles.label}>{t("autoUpdate")}</span>
               <input
                 className={styles.switch}
@@ -419,44 +450,23 @@ export function Settings({
                 checked={settings?.auto_update ?? true}
                 onChange={(e) => handleChange("auto_update", e.target.checked)}
               />
-            </div>
-            <div className={styles.settingBlock}>
-              <div className={styles.settingRow}>
-                <div className={styles.settingLabelActions}>
-                  <span className={styles.label}>
-                    {t("newWallpaperNotification")}
-                  </span>
-                  <button
-                    onClick={handleTestWallpaperNotification}
-                    className={cn(
-                      btnStyles.btn,
-                      btnStyles.btnLink,
-                      btnStyles.btnSmall,
-                      styles.inlineLinkButton,
-                    )}
-                    type="button"
-                    disabled={testingNotification}
-                  >
-                    {testingNotification
-                      ? t("testingWallpaperNotification")
-                      : t("testWallpaperNotification")}
-                  </button>
-                </div>
-                <input
-                  className={styles.switch}
-                  type="checkbox"
-                  aria-label={t("newWallpaperNotification")}
-                  checked={settings?.new_wallpaper_notification ?? false}
-                  onChange={(e) =>
-                    handleChange("new_wallpaper_notification", e.target.checked)
-                  }
-                />
+            </label>
+            <div className={styles.settingRow}>
+              <div className={styles.settingLabelActions}>
+                <label className={styles.label} htmlFor={notificationId}>
+                  {t("newWallpaperNotification")}
+                </label>
+                <NotificationPreview />
               </div>
-              {notificationTestError && (
-                <div className={styles.transferError} role="alert">
-                  {t("testWallpaperNotificationError")}: {notificationTestError}
-                </div>
-              )}
+              <input
+                className={styles.switch}
+                type="checkbox"
+                id={notificationId}
+                checked={settings?.new_wallpaper_notification ?? false}
+                onChange={(e) =>
+                  handleChange("new_wallpaper_notification", e.target.checked)
+                }
+              />
             </div>
           </section>
 
@@ -469,6 +479,7 @@ export function Settings({
               <div className={styles.settingControl}>
                 <SegmentedControl
                   name="theme"
+                  label={t("theme")}
                   options={[
                     { value: "system", label: t("themeSystem") },
                     { value: "light", label: t("themeLight") },
@@ -484,6 +495,7 @@ export function Settings({
               <div className={styles.settingControl}>
                 <SegmentedControl
                   name="language"
+                  label={t("language")}
                   options={[
                     { value: "auto", label: t("languageAuto") },
                     { value: "zh-CN", label: t("languageZhCN") },
@@ -505,13 +517,10 @@ export function Settings({
                   <select
                     className={styles.select}
                     value={settings?.mkt ?? "zh-CN"}
-                    onChange={async (e) => {
-                      await handleChange("mkt", e.target.value);
-                      await fetchMarketStatus();
-                      if (onLanguageChange) {
-                        onLanguageChange();
-                      }
-                    }}
+                    aria-label={t("market")}
+                    aria-describedby={marketHintId}
+                    ref={marketRef}
+                    onChange={(e) => handleChange("mkt", e.target.value)}
                   >
                     {marketGroups.map((group) => (
                       <optgroup
@@ -528,21 +537,28 @@ export function Settings({
                   </select>
                 </div>
               </div>
-              <div className={styles.hint}>{t("marketHint")}</div>
-              {marketStatus?.is_mismatch && !dismissed && (
+              {marketStatus?.is_mismatch && !dismissed ? (
                 <div className={styles.mktWarning}>
-                  <span>
+                  <span id={marketHintId} role="status">
                     {t("marketMismatchWarning")
                       .replace("{actualMkt}", marketStatus.effective_mkt)
                       .replace("{requestedMkt}", marketStatus.requested_mkt)}
                   </span>
                   <button
+                    type="button"
                     className={styles.btnDismiss}
-                    onClick={() => setDismissed(true)}
-                    aria-label="dismiss"
+                    onClick={() => {
+                      setDismissed(true);
+                      marketRef.current?.focus();
+                    }}
+                    aria-label={t("dismissMarketMismatch")}
                   >
                     ×
                   </button>
+                </div>
+              ) : (
+                <div id={marketHintId} className={styles.hint}>
+                  {t("marketHint")}
                 </div>
               )}
             </div>
@@ -550,6 +566,21 @@ export function Settings({
               <div className={styles.settingRow}>
                 <span className={styles.label}>{t("saveDirectory")}</span>
                 <div className={styles.inlineActions}>
+                  {settings?.save_directory &&
+                    settings.save_directory !== defaultDir && (
+                      <button
+                        onClick={() => handleChange("save_directory", null)}
+                        className={cn(
+                          btnStyles.btn,
+                          btnStyles.btnLink,
+                          btnStyles.btnSmall,
+                          styles.restoreButton,
+                        )}
+                        type="button"
+                      >
+                        {t("restoreDefault")}
+                      </button>
+                    )}
                   <button
                     onClick={handleOpenFolder}
                     className={cn(
@@ -586,20 +617,6 @@ export function Settings({
                 {settings?.save_directory ??
                   (defaultDir ? defaultDir : t("loading"))}
               </div>
-              {settings?.save_directory &&
-                settings.save_directory !== defaultDir && (
-                  <button
-                    onClick={() => handleChange("save_directory", null)}
-                    className={cn(
-                      btnStyles.btn,
-                      btnStyles.btnLink,
-                      btnStyles.btnSmall,
-                    )}
-                    type="button"
-                  >
-                    {t("restoreDefault")}
-                  </button>
-                )}
             </div>
 
             <div className={styles.settingBlock}>
@@ -616,9 +633,12 @@ export function Settings({
                     )}
                     type="button"
                     title={t("importSelectDirectory")}
-                    disabled={importing}
+                    disabled={transfer !== null}
+                    aria-busy={transfer === "import"}
                   >
-                    {importing ? t("importInProgress") : t("importAction")}
+                    {transfer === "import"
+                      ? t("importInProgress")
+                      : t("importAction")}
                   </button>
                   <button
                     onClick={handleExport}
@@ -630,41 +650,42 @@ export function Settings({
                     )}
                     type="button"
                     title={t("exportSelectDirectory")}
-                    disabled={exporting}
+                    disabled={transfer !== null}
+                    aria-busy={transfer === "export"}
                   >
-                    {exporting ? t("exportInProgress") : t("exportAction")}
+                    {transfer === "export"
+                      ? t("exportInProgress")
+                      : t("exportAction")}
                   </button>
                 </div>
               </div>
-              <div className={styles.dirInfo} title={dataStatsText}>
-                {dataStatsText}
-              </div>
-              {importMessage && (
-                <div
-                  className={
-                    importMessage.type === "success"
-                      ? styles.transferSuccess
-                      : styles.transferError
-                  }
-                >
-                  {importMessage.text}
+              {transferMessage ? (
+                <div className={cn(styles.dirInfo, styles.transferResult)}>
+                  <span
+                    role={transferMessage.type === "error" ? "alert" : "status"}
+                    title={transferMessage.text}
+                    tabIndex={0}
+                  >
+                    {transferMessage.text}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.btnDismiss}
+                    onClick={() => setTransferMessage(null)}
+                    aria-label={t("showDataStats")}
+                  >
+                    ×
+                  </button>
                 </div>
-              )}
-              {exportMessage && (
-                <div
-                  className={
-                    exportMessage.type === "success"
-                      ? styles.transferSuccess
-                      : styles.transferError
-                  }
-                >
-                  {exportMessage.text}
+              ) : (
+                <div className={styles.dirInfo} title={dataStatsText}>
+                  {dataStatsText}
                 </div>
               )}
             </div>
           </section>
-        </div>
-      </div>
-    </div>
+        </>
+      )}
+    </Modal>
   );
 }

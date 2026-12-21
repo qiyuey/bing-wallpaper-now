@@ -153,6 +153,27 @@ describe("App", () => {
     expect(screen.getByText("Now")).toBeInTheDocument();
   });
 
+  it("reuses the first card's successful load for the gallery background", async () => {
+    const preload = vi.fn();
+    vi.stubGlobal(
+      "Image",
+      class {
+        constructor() {
+          preload();
+        }
+      },
+    );
+    const { container } = renderWithTheme(<App />);
+    const image = await screen.findByAltText("Test Wallpaper");
+    const app = container.firstElementChild as HTMLElement;
+    expect(app.style.getPropertyValue("--ambient-bg")).toBe("");
+    fireEvent.load(image);
+    expect(app.style.getPropertyValue("--ambient-bg")).toBe(
+      `url("${image.getAttribute("src")}")`,
+    );
+    expect(preload).not.toHaveBeenCalled();
+  });
+
   it("should use current system wallpaper as ambient background", async () => {
     vi.mocked(invoke).mockImplementation((cmd: string) => {
       if (cmd === "get_wallpaper_directory") {
@@ -236,6 +257,7 @@ describe("App", () => {
     });
 
     const refreshButton = screen.getByLabelText("更新");
+    await waitFor(() => expect(refreshButton).toBeEnabled());
     fireEvent.click(refreshButton);
 
     await waitFor(() => {
@@ -415,7 +437,7 @@ describe("App", () => {
       if (cmd === "get_wallpaper_directory") {
         return Promise.resolve(mockFolderPath);
       }
-      if (cmd === "ensure_wallpaper_directory_exists") {
+      if (cmd === "open_wallpaper_directory") {
         return Promise.resolve();
       }
       if (cmd === "get_wallpaper_directory") {
@@ -455,7 +477,7 @@ describe("App", () => {
     }
 
     await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("get_wallpaper_directory");
+      expect(invoke).toHaveBeenCalledWith("open_wallpaper_directory");
     });
   });
 
@@ -525,8 +547,6 @@ describe("App", () => {
   });
 
   it("should handle set wallpaper error", async () => {
-    // This test is covered by WallpaperCard tests
-    // We just verify the mock setup works correctly
     vi.mocked(invoke).mockImplementation((cmd: string) => {
       if (cmd === "set_desktop_wallpaper") {
         return Promise.reject(new Error("Failed to set wallpaper"));
@@ -560,9 +580,14 @@ describe("App", () => {
       expect(screen.getByText("Test Wallpaper")).toBeInTheDocument();
     });
 
-    // The actual error handling is tested in WallpaperCard.test.tsx
-    // Here we just verify the component renders correctly with the mock
-    expect(screen.getByText("Test Wallpaper")).toBeInTheDocument();
+    fireEvent.load(screen.getByAltText("Test Wallpaper"));
+    fireEvent.click(screen.getByRole("button", { name: "设置壁纸" }));
+    expect(await screen.findByText("设置失败，重试")).toBeInTheDocument();
+    expect(screen.queryByText("当前壁纸")).not.toBeInTheDocument();
+    expect(notificationUtils.showSystemNotification).toHaveBeenCalledWith(
+      "设置壁纸失败",
+      expect.stringContaining("Failed to set wallpaper"),
+    );
   });
 
   it("should handle force update error gracefully", async () => {
@@ -600,6 +625,7 @@ describe("App", () => {
     });
 
     const refreshButton = screen.getByLabelText("更新");
+    await waitFor(() => expect(refreshButton).toBeEnabled());
     fireEvent.click(refreshButton);
 
     await waitFor(() => {
@@ -628,7 +654,7 @@ describe("App", () => {
     );
 
     vi.mocked(invoke).mockImplementation((cmd: string) => {
-      if (cmd === "get_wallpaper_directory") {
+      if (cmd === "open_wallpaper_directory") {
         return Promise.reject(new Error("Directory not found"));
       }
       if (cmd === "get_wallpaper_directory") {
@@ -701,7 +727,7 @@ describe("App", () => {
     consoleErrorSpy.mockRestore();
   });
 
-  it("should handle ensure_wallpaper_directory_exists error", async () => {
+  it("should report directory creation errors", async () => {
     const consoleErrorSpy = vi
       .spyOn(console, "error")
       .mockImplementation(() => {});
@@ -720,7 +746,7 @@ describe("App", () => {
       if (cmd === "get_wallpaper_directory") {
         return Promise.resolve("/test/path");
       }
-      if (cmd === "ensure_wallpaper_directory_exists") {
+      if (cmd === "open_wallpaper_directory") {
         return Promise.reject(new Error("Cannot create directory"));
       }
       if (cmd === "get_wallpaper_directory") {

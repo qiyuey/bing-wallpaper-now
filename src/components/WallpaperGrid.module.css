@@ -73,7 +73,7 @@
   margin: 0;
   font-size: 0.8125rem;
   font-weight: 400;
-  color: var(--text-tertiary, #6e6e73);
+  color: var(--text-primary);
   max-width: 440px;
   line-height: 1.5;
 }

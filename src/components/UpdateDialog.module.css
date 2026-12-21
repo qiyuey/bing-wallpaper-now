@@ -3,6 +3,7 @@
   font-size: 0.875rem;
   color: var(--text-secondary);
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .statusBlock {
@@ -46,12 +47,31 @@
 
 .errorBox {
   margin-bottom: 1rem;
-  padding: 0.625rem 0.75rem;
-  border-radius: 8px;
-  background-color: var(--error-bg);
-  color: var(--error-color);
   font-size: 0.8125rem;
   line-height: 1.4;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.errorBox summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.errorBox summary::marker {
+  color: var(--error-color);
+}
+
+.errorBox p {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  max-height: 7rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  user-select: text;
 }
 
 .actions {

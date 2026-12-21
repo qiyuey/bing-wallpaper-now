@@ -7,7 +7,7 @@ import {
   type CSSProperties,
 } from "react";
 import { List, RowComponentProps, useDynamicRowHeight } from "react-window";
-import { WallpaperCard } from "./WallpaperCard";
+import { WallpaperCard, type WallpaperActionState } from "./WallpaperCard";
 import { LocalWallpaper } from "../types";
 import {
   CARDS_PER_ROW,
@@ -17,9 +17,12 @@ import {
 import { CONTAINER } from "../config/ui";
 import { useI18n } from "../i18n/I18nContext";
 import styles from "./WallpaperGrid.module.css";
+import glassStyles from "../styles/liquid-glass.module.css";
 
-interface WallpaperGridProps {
+interface WallpaperGridProps extends WallpaperActionState {
+  onRefresh?: () => void;
   wallpapers: LocalWallpaper[];
+  onFirstImageReady?: (url: string) => void;
   onSetWallpaper: (wallpaper: LocalWallpaper) => void;
   loading?: boolean;
   showEmptyState?: boolean;
@@ -31,11 +34,8 @@ interface WallpaperGridProps {
 const DEFAULT_ROW_HEIGHT = calculateRowHeight();
 
 // Row 渲染组件的额外数据类型
-interface RowData {
-  wallpapers: LocalWallpaper[];
+interface RowData extends WallpaperGridProps {
   cardsPerRow: number;
-  onSetWallpaper: (wallpaper: LocalWallpaper) => void;
-  wallpaperDirectory: string;
 }
 
 // Row 提取到模块作用域，避免每次 WallpaperGrid 渲染时创建新函数引用，
@@ -44,9 +44,13 @@ function Row({
   index,
   style,
   wallpapers,
+  onFirstImageReady,
   cardsPerRow,
   onSetWallpaper,
   wallpaperDirectory,
+  currentPath,
+  applyingPath,
+  failedPath,
 }: RowComponentProps<RowData>) {
   const startIndex = index * cardsPerRow;
   const rowWallpapers = wallpapers.slice(startIndex, startIndex + cardsPerRow);
@@ -60,10 +64,16 @@ function Row({
 
   return (
     <div style={rowStyle} className={styles.row}>
-      {rowWallpapers.map((wallpaper) => (
+      {rowWallpapers.map((wallpaper, column) => (
         <div key={`${wallpaper.end_date}-${index}`} className={styles.rowItem}>
           <WallpaperCard
             wallpaper={wallpaper}
+            onImageReady={
+              startIndex + column === 0 ? onFirstImageReady : undefined
+            }
+            currentPath={currentPath}
+            applyingPath={applyingPath}
+            failedPath={failedPath}
             onSetWallpaper={onSetWallpaper}
             wallpaperDirectory={wallpaperDirectory}
           />
@@ -75,9 +85,14 @@ function Row({
 
 export const WallpaperGrid = memo(function WallpaperGrid({
   wallpapers,
+  onFirstImageReady,
   onSetWallpaper,
   loading = false,
   showEmptyState = true,
+  onRefresh,
+  currentPath,
+  applyingPath,
+  failedPath,
   wallpaperDirectory,
 }: WallpaperGridProps) {
   const { t } = useI18n();
@@ -137,20 +152,28 @@ export const WallpaperGrid = memo(function WallpaperGrid({
     key: cardsPerRow,
   });
 
-  if (loading) {
-    return <div ref={containerRef} className={styles.container} />;
-  }
-
-  if (wallpapers.length === 0 && !showEmptyState) {
-    return <div ref={containerRef} className={styles.container} />;
-  }
-
   if (wallpapers.length === 0) {
     return (
       <div ref={containerRef} className={styles.container}>
         <div className={styles.gridEmpty}>
-          <p className={styles.stateTitle}>{t("noWallpapers")}</p>
-          <p className={styles.gridEmptyHint}>{t("noWallpapersHint")}</p>
+          {loading ? (
+            <p role="status">{t("loading")}</p>
+          ) : (
+            showEmptyState && (
+              <>
+                <p className={styles.stateTitle}>{t("noWallpapers")}</p>
+                <p className={styles.gridEmptyHint}>{t("noWallpapersHint")}</p>
+                {onRefresh && (
+                  <button
+                    className={glassStyles.imageControl}
+                    onClick={onRefresh}
+                  >
+                    {t("refreshWallpaper")}
+                  </button>
+                )}
+              </>
+            )
+          )}
         </div>
       </div>
     );
@@ -170,6 +193,10 @@ export const WallpaperGrid = memo(function WallpaperGrid({
           rowComponent={Row}
           rowProps={{
             wallpapers,
+            onFirstImageReady,
+            currentPath,
+            applyingPath,
+            failedPath,
             cardsPerRow,
             onSetWallpaper: handleSetWallpaper,
             wallpaperDirectory,

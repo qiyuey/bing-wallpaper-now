@@ -19,7 +19,10 @@ import { createSafeUnlisten } from "../utils/eventListener";
  */
 export function useBingWallpapers() {
   const [localWallpapers, setLocalWallpapers] = useState<LocalWallpaper[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [wallpaperDirectory, setWallpaperDirectory] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const latestRequest = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   const [lastUpdateTime, setLastUpdateTime] = useState<string | null>(null);
@@ -32,43 +35,59 @@ export function useBingWallpapers() {
    * 获取本地壁纸列表
    * @param showLoading 是否显示加载状态，默认 false 避免不必要的闪烁
    */
-  const fetchLocalWallpapers = useCallback(async (showLoading = false) => {
-    if (showLoading) {
-      setLoading(true);
-    }
-    setError(null);
-    try {
-      const wallpapersRaw = await invoke<LocalWallpaperRaw[]>(
-        "get_local_wallpapers",
-      );
-      // 转换短字段名为完整字段名
-      const wallpapers = normalizeWallpapers(wallpapersRaw);
-      // 只有数据真正变化时才更新状态，避免不必要的重渲染
-      // 注意：使用深度比较确保 title 和 copyright 变化时也能检测到
-      setLocalWallpapers((prev) => {
-        // 先比较数组长度
-        if (prev.length !== wallpapers.length) {
-          return wallpapers;
-        }
-        // 比较每个 wallpaper 的关键字段（title 和 copyright 可能因语言变化而变化）
-        const hasChanges = prev.some((p, i) => {
-          const w = wallpapers[i];
-          return (
-            p.end_date !== w.end_date ||
-            p.title !== w.title ||
-            p.copyright !== w.copyright
-          );
-        });
-        return hasChanges ? wallpapers : prev;
-      });
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      if (showLoading) {
-        setLoading(false);
+  const fetchLocalWallpapers = useCallback(
+    async (showLoading = false, resetLibrary = false) => {
+      const request = ++latestRequest.current;
+      if (resetLibrary) {
+        setLocalWallpapers([]);
+        setWallpaperDirectory("");
       }
-    }
-  }, []);
+      if (showLoading) {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const [wallpapersRaw, directory] = await Promise.all([
+          invoke<LocalWallpaperRaw[]>("get_local_wallpapers"),
+          invoke<string>("get_wallpaper_directory"),
+        ]);
+        // 目录或市场切换后，忽略旧请求，避免把新文件名与旧目录混用。
+        if (request !== latestRequest.current) return;
+        // 转换短字段名为完整字段名
+        const wallpapers = normalizeWallpapers(wallpapersRaw);
+        setWallpaperDirectory(directory);
+        // 只有数据真正变化时才更新状态，避免不必要的重渲染
+        // 注意：使用深度比较确保 title 和 copyright 变化时也能检测到
+        setLocalWallpapers((prev) => {
+          // 先比较数组长度
+          if (prev.length !== wallpapers.length) {
+            return wallpapers;
+          }
+          // 比较每个 wallpaper 的关键字段（title 和 copyright 可能因语言变化而变化）
+          const hasChanges = prev.some((p, i) => {
+            const w = wallpapers[i];
+            return (
+              p.end_date !== w.end_date ||
+              p.title !== w.title ||
+              p.copyright !== w.copyright ||
+              p.copyright_link !== w.copyright_link ||
+              p.urlbase !== w.urlbase ||
+              p.file_name !== w.file_name ||
+              p.legacy_file_name !== w.legacy_file_name
+            );
+          });
+          return hasChanges ? wallpapers : prev;
+        });
+      } catch (err) {
+        if (request === latestRequest.current) setError(String(err));
+      } finally {
+        if (request === latestRequest.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   /**
    * 后端状态轮询：最后更新时间 + 当前生效的 mkt
@@ -105,26 +124,30 @@ export function useBingWallpapers() {
    */
   const forceUpdate = useCallback(
     async (_force: boolean = false) => {
-      setLoading(true);
+      setRefreshing(true);
       setError(null);
       try {
         await invoke("force_update");
-        await fetchLocalWallpapers(true);
+        await fetchLocalWallpapers();
         await pollStatus();
       } catch (err) {
         setError(String(err));
         throw err;
       } finally {
-        setLoading(false);
+        setRefreshing(false);
       }
     },
     [fetchLocalWallpapers, pollStatus],
   );
 
+  const reloadLibrary = useCallback(() => {
+    void fetchLocalWallpapers(true, true);
+    void pollStatus();
+  }, [fetchLocalWallpapers, pollStatus]);
+
   // 初始加载：加载本地壁纸、轮询状态、获取市场列表
   useEffect(() => {
     fetchLocalWallpapers(true);
-    pollStatus();
     invoke<MarketGroup[]>("get_supported_mkts")
       .then((groups) => {
         const map = new Map<string, string>();
@@ -256,10 +279,12 @@ export function useBingWallpapers() {
 
   return {
     localWallpapers,
-    loading,
+    wallpaperDirectory,
+    loading: loading || refreshing,
     error,
     lastUpdateTime,
     effectiveMktLabel,
+    reloadLibrary,
     fetchLocalWallpapers,
     setDesktopWallpaper,
     forceUpdate,

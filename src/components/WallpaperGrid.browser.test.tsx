@@ -53,13 +53,34 @@ describe("WallpaperGrid", () => {
       await waitFor(() => {
         const rows = container.querySelectorAll(`.${gridStyles.row}`);
         expect(rows.length).toBeGreaterThan(1);
-        expect(rows[0].querySelectorAll("h3")).toHaveLength(columns);
+        expect(rows[0].querySelectorAll("h2")).toHaveLength(columns);
         const firstCard = rows[0].firstElementChild!.getBoundingClientRect();
         const nextCard = rows[1].firstElementChild!.getBoundingClientRect();
         expect(firstCard.height).toBeGreaterThan(200);
         expect(nextCard.top).toBeGreaterThanOrEqual(firstCard.bottom);
       });
     }
+  });
+
+  it("uses the same glass surface for the current status and the apply action", async () => {
+    renderWithI18n(
+      <WallpaperGrid
+        wallpapers={mockWallpapers}
+        onSetWallpaper={mockOnSetWallpaper}
+        wallpaperDirectory={mockWallpaperDirectory}
+        currentPath={mockWallpaperDirectory + "/20240102.jpg"}
+      />,
+    );
+    const current = await screen.findByText("当前壁纸");
+    const apply = await screen.findByRole("button", { name: "设置壁纸" });
+    expect(current).toHaveAttribute("role", "status");
+    expect(current.querySelector("svg")).not.toBeNull();
+    const material = getComputedStyle(current);
+    expect(material.backdropFilter).toContain("blur(");
+    expect(material.backgroundColor).toBe(
+      getComputedStyle(apply).backgroundColor,
+    );
+    expect(material.borderRadius).toBe(getComputedStyle(apply).borderRadius);
   });
 
   it("virtualizes a large collection and renders the last card after scrolling", async () => {
@@ -73,7 +94,7 @@ describe("WallpaperGrid", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Wallpaper 1")).toBeVisible();
-      expect(container.querySelectorAll("h3").length).toBeLessThan(90);
+      expect(container.querySelectorAll("h2").length).toBeLessThan(90);
     });
     expect(screen.queryByText("Wallpaper 90")).not.toBeInTheDocument();
     const list = container.querySelector<HTMLElement>(
@@ -84,7 +105,7 @@ describe("WallpaperGrid", () => {
       list.scrollTo({ top: list.scrollHeight, behavior: "instant" });
       expect(screen.getByText("Wallpaper 90")).toBeVisible();
     });
-    expect(container.querySelectorAll("h3").length).toBeLessThan(90);
+    expect(container.querySelectorAll("h2").length).toBeLessThan(90);
     expect(screen.queryByText("Wallpaper 1")).not.toBeInTheDocument();
   });
 
@@ -113,9 +134,7 @@ describe("WallpaperGrid", () => {
     );
 
     expect(screen.getByText("暂无壁纸")).toBeInTheDocument();
-    expect(
-      screen.getByText(/点击上方刷新按钮获取最新壁纸/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/请检查网络连接/)).toBeInTheDocument();
   });
 
   it("should suppress empty state when requested", () => {
@@ -159,7 +178,7 @@ describe("WallpaperGrid", () => {
     );
 
     await waitFor(() => {
-      const wallpaperCards = container.querySelectorAll("h3");
+      const wallpaperCards = container.querySelectorAll("h2");
       expect(wallpaperCards.length).toBe(mockWallpapers.length);
     });
   });
@@ -189,9 +208,7 @@ describe("WallpaperGrid", () => {
 
     // 当 loading 默认为 false 且没有壁纸时，应该显示空状态
     expect(screen.getByText("暂无壁纸")).toBeInTheDocument();
-    expect(
-      screen.getByText(/点击上方刷新按钮获取最新壁纸/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/请检查网络连接/)).toBeInTheDocument();
   });
 
   it("should render wallpaper grid with single wallpaper", async () => {

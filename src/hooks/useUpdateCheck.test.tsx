@@ -184,7 +184,42 @@ describe("useUpdateCheck", () => {
     expect(showSystemNotification).toHaveBeenCalledTimes(1);
   });
 
-  it("should allow clearing updateInfo via setUpdateInfo(null)", async () => {
+  it("shows the same active update for overlapping and repeated checks", async () => {
+    const first = createMockUpdate("2.0.0");
+    vi.mocked(check)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValue(createMockUpdate("3.0.0"));
+    const { result } = renderHook(() => useUpdateCheck(), { wrapper });
+    const checkNow = eventCallbacks.get("tray-check-updates")!;
+    await act(async () => {
+      await Promise.all([checkNow(), checkNow()]);
+    });
+    expect(check).toHaveBeenCalledOnce();
+    await act(async () => {
+      await checkNow();
+    });
+    expect(result.current.updateInfo?.update).toBe(first);
+    expect(check).toHaveBeenCalledOnce();
+    expect(first.close).not.toHaveBeenCalled();
+    act(() => result.current.dismissUpdate());
+    await act(async () => {
+      await checkNow();
+    });
+    expect(result.current.updateInfo?.version).toBe("3.0.0");
+  });
+
+  it("releases results that arrive after unmount", async () => {
+    const update = createMockUpdate("2.0.0");
+    vi.mocked(check).mockResolvedValueOnce(update);
+    const { unmount } = renderHook(() => useUpdateCheck(), { wrapper });
+    const checking = eventCallbacks.get("tray-check-updates")!();
+    unmount();
+    await checking;
+    expect(update.close).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalledWith("show_main_window");
+  });
+
+  it("should allow clearing updateInfo via dismissUpdate()", async () => {
     const mockUpdate = createMockUpdate("2.0.0");
     vi.mocked(check).mockResolvedValue(mockUpdate);
     vi.mocked(invoke).mockResolvedValue(false);
@@ -204,13 +239,37 @@ describe("useUpdateCheck", () => {
     expect(result.current.updateInfo).not.toBeNull();
 
     act(() => {
-      result.current.setUpdateInfo(null);
+      result.current.dismissUpdate();
     });
 
     expect(result.current.updateInfo).toBeNull();
   });
 
   describe("auto-check on startup", () => {
+    it("joins a startup check from the tray without losing the manual response", async () => {
+      let finish!: (update: Update) => void;
+      vi.mocked(check).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      vi.useFakeTimers();
+      try {
+        const { result } = renderHook(() => useUpdateCheck(), { wrapper });
+        await act(async () => {
+          vi.advanceTimersByTime(60000);
+          const manual = eventCallbacks.get("tray-check-updates")!();
+          finish(createMockUpdate("2.0.0"));
+          await manual;
+        });
+        expect(check).toHaveBeenCalledOnce();
+        expect(result.current.updateInfo?.version).toBe("2.0.0");
+        expect(invoke).toHaveBeenCalledWith("show_main_window");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("should auto-check after 60s and set updateInfo if update available", async () => {
       const mockUpdate = createMockUpdate("3.0.0");
       vi.mocked(check).mockResolvedValue(mockUpdate);
@@ -247,6 +306,7 @@ describe("useUpdateCheck", () => {
         version: "3.0.0",
       });
       expect(result.current.updateInfo).toBeNull();
+      expect(mockUpdate.close).toHaveBeenCalledOnce();
       // Silent auto-check should NOT show notification
       expect(showSystemNotification).not.toHaveBeenCalled();
 
@@ -304,7 +364,12 @@ describe("useUpdateCheck", () => {
         .mockImplementation(() => {});
 
       // check() returns a promise that never resolves (simulating DNS hang)
-      vi.mocked(check).mockReturnValue(new Promise(() => {}));
+      let complete!: (update: Update) => void;
+      vi.mocked(check).mockReturnValue(
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+      );
 
       renderHook(() => useUpdateCheck(), { wrapper });
 
@@ -329,6 +394,11 @@ describe("useUpdateCheck", () => {
       );
       expect(showSystemNotification).toHaveBeenCalledTimes(1);
 
+      const lateUpdate = createMockUpdate("2.0.0");
+      await act(async () => {
+        complete(lateUpdate);
+      });
+      expect(lateUpdate.close).toHaveBeenCalledOnce();
       consoleSpy.mockRestore();
       vi.useRealTimers();
     });

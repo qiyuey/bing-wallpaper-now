@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { check, Update } from "@tauri-apps/plugin-updater";
+import { closeUpdate } from "../utils/closeUpdate";
 import { createSafeUnlisten } from "../utils/eventListener";
 import { showSystemNotification } from "../utils/notification";
 import { useI18n } from "../i18n/I18nContext";
@@ -47,14 +48,33 @@ function compareVersions(a: string, b: string): number {
   return parsedA.preRelease.localeCompare(parsedB.preRelease);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(
-      () => reject(new Error(`Update check timed out after ${ms}ms`)),
-      ms,
-    );
-    promise.then(resolve, reject).finally(() => window.clearTimeout(timer));
+async function findAvailableUpdate(): Promise<Update | null> {
+  let expired = false;
+  const update = await new Promise<Update | null>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      expired = true;
+      reject(new Error(`Update check timed out after ${CHECK_TIMEOUT_MS}ms`));
+    }, CHECK_TIMEOUT_MS);
+    check({ timeout: 10000 })
+      .then((result) => {
+        if (expired && result) closeUpdate(result);
+        else resolve(result);
+      }, reject)
+      .finally(() => window.clearTimeout(timer));
   });
+
+  if (!update) return null;
+  try {
+    const ignored = await invoke<boolean>("is_version_ignored", {
+      version: update.version,
+    });
+    if (!ignored) return update;
+  } catch (err) {
+    closeUpdate(update);
+    throw err;
+  }
+  closeUpdate(update);
+  return null;
 }
 
 async function checkLatestJsonFallback(): Promise<ManualCheckFallbackResult> {
@@ -86,135 +106,100 @@ export function useUpdateCheck() {
   });
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const pendingCheckRef = useRef<Promise<UpdateInfo | null> | null>(null);
+  const active = useRef<Update | null>(null);
 
-  const performCheckRef = useRef(
-    async (options: { showNoUpdate: boolean }): Promise<UpdateInfo | null> => {
-      if (pendingCheckRef.current) {
-        await pendingCheckRef.current.catch(() => {});
-      }
+  // The dialog owns its native handle until dismissal, including while it is
+  // installing. A second tray check should only bring that dialog to the front.
+  const dismissUpdate = () => {
+    active.current = null;
+    setUpdateInfo(null);
+  };
 
-      const promise = (async (): Promise<UpdateInfo | null> => {
-        const currentT = tRef.current;
-        try {
-          const update = await withTimeout(
-            check({ timeout: 10000 }),
-            CHECK_TIMEOUT_MS,
-          );
-
-          if (!update) {
-            if (options.showNoUpdate) {
-              showSystemNotification(
-                currentT("checkForUpdates"),
-                currentT("noUpdateAvailable"),
-              );
-            }
-            return null;
-          }
-
-          const isIgnored = await invoke<boolean>("is_version_ignored", {
-            version: update.version,
-          });
-
-          if (isIgnored && !options.showNoUpdate) {
-            return null;
-          }
-
-          if (isIgnored && options.showNoUpdate) {
-            showSystemNotification(
-              currentT("checkForUpdates"),
-              currentT("noUpdateAvailable"),
-            );
-            return null;
-          }
-
-          return {
-            version: update.version,
-            body: update.body,
-            update,
-          };
-        } catch (err) {
-          console.error("Failed to check for updates:", err);
-          if (options.showNoUpdate) {
-            const fallbackResult = await checkLatestJsonFallback();
-            showSystemNotification(
-              currentT("checkForUpdates"),
-              currentT(
-                fallbackResult === "no-update"
-                  ? "noUpdateAvailable"
-                  : "updateCheckFailed",
-              ),
-            );
-          }
-          return null;
-        } finally {
-          pendingCheckRef.current = null;
-        }
-      })();
-
-      pendingCheckRef.current = promise;
-      return promise;
-    },
-  );
-
-  // Listen for tray-triggered manual update check event.
-  // Uses ref pattern (like useTrayEvents) so the listener is registered once
-  // and survives re-renders caused by i18n loading transitions.
   useEffect(() => {
     let mounted = true;
     let unlisten: (() => void) | undefined;
+    let pending: Promise<void> | undefined;
+    let manual = false;
 
-    (async () => {
+    const performCheck = async () => {
       try {
-        const unlistenFn = await listen("tray-check-updates", async () => {
-          const info = await performCheckRef.current({
-            showNoUpdate: true,
-          });
-          if (info && mounted) {
-            try {
-              await invoke("show_main_window");
-            } catch (err) {
-              console.error("Failed to show main window for update:", err);
-            }
-            setUpdateInfo(info);
+        if (!active.current) {
+          const update = await findAvailableUpdate();
+          if (!mounted) {
+            if (update) closeUpdate(update);
+            return;
           }
-        });
-        const safe = createSafeUnlisten(unlistenFn);
-
-        if (mounted) {
-          unlisten = safe;
-        } else {
-          safe();
+          if (update) {
+            active.current = update;
+            setUpdateInfo({
+              version: update.version,
+              body: update.body,
+              update,
+            });
+          }
         }
-      } catch (e) {
-        console.error("Failed to bind tray-check-updates event:", e);
-      }
-    })();
 
+        if (!manual) return;
+        if (active.current) {
+          try {
+            await invoke("show_main_window");
+          } catch (err) {
+            console.error("Failed to show main window for update:", err);
+          }
+        } else {
+          const t = tRef.current;
+          await showSystemNotification(
+            t("checkForUpdates"),
+            t("noUpdateAvailable"),
+          );
+        }
+      } catch (err) {
+        console.error("Failed to check for updates:", err);
+        if (mounted && manual) {
+          const fallbackResult = await checkLatestJsonFallback();
+          if (!mounted) return;
+          const t = tRef.current;
+          await showSystemNotification(
+            t("checkForUpdates"),
+            t(
+              fallbackResult === "no-update"
+                ? "noUpdateAvailable"
+                : "updateCheckFailed",
+            ),
+          );
+        }
+      }
+    };
+
+    // Coalesce the startup timer and repeated tray clicks. A manual request
+    // joining a silent check still gets a visible response.
+    const checkNow = (fromTray: boolean) => {
+      if (!mounted) return;
+      manual ||= fromTray;
+      pending ??= performCheck().finally(() => {
+        pending = undefined;
+        manual = false;
+      });
+      return pending;
+    };
+
+    listen("tray-check-updates", () => checkNow(true))
+      .then((fn) => {
+        const safe = createSafeUnlisten(fn);
+        if (mounted) unlisten = safe;
+        else safe();
+      })
+      .catch((err) =>
+        console.error("Failed to bind tray-check-updates event:", err),
+      );
+
+    const timeoutId = window.setTimeout(() => checkNow(false), 60000);
     return () => {
       mounted = false;
+      window.clearTimeout(timeoutId);
       unlisten?.();
     };
   }, []);
 
-  // Auto-check on startup after 60s delay (silent -- no notification on "no update")
-  useEffect(() => {
-    let mounted = true;
-
-    const timeoutId = window.setTimeout(async () => {
-      if (!mounted) return;
-
-      const info = await performCheckRef.current({ showNoUpdate: false });
-      if (info && mounted) {
-        setUpdateInfo(info);
-      }
-    }, 60000);
-
-    return () => {
-      mounted = false;
-      window.clearTimeout(timeoutId);
-    };
-  }, []);
-
-  return { updateInfo, setUpdateInfo };
+  return { updateInfo, dismissUpdate };
 }

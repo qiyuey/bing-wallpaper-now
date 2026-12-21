@@ -1,4 +1,14 @@
-.overlay {
+.overlay::backdrop {
+  background: transparent;
+}
+
+.overlay[open] {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  color: inherit;
+  border: none;
   position: fixed;
   top: 0;
   left: 0;
@@ -42,6 +52,19 @@
   margin: auto 1rem;
 }
 
+.preview {
+  max-width: 1200px;
+}
+
+.small {
+  max-width: 480px;
+  text-align: center;
+}
+
+.large {
+  max-width: 580px;
+}
+
 :root[data-theme="dark"] .modal {
   backdrop-filter: blur(60px) saturate(120%) brightness(0.8);
 }
@@ -61,17 +84,37 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 0.875rem;
   padding: 1.125rem 1.5rem;
   border-bottom: 0.5px solid var(--border-primary);
 }
 
+.modal
+  :is(
+    a,
+    button,
+    select,
+    summary,
+    [tabindex="0"],
+    input[type="checkbox"]
+  ):focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: 2px;
+}
+
 .headerLeft {
+  min-width: 0;
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
 }
 
 .header h2 {
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   font-size: 1.125rem;
   font-weight: 600;
   color: var(--text-primary);

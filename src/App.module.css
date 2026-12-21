@@ -70,61 +70,28 @@
   flex-shrink: 0;
 }
 
-.appTitleMain {
+.appTitleMain,
+.appTitleAccent {
   font-size: 1.25rem;
-  font-weight: 800;
-  letter-spacing: 0;
-  background: linear-gradient(
-    135deg,
-    var(--text-primary) 0%,
-    var(--text-secondary) 100%
-  );
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  font-family:
-    -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "MiSans",
-    "HarmonyOS Sans SC", "PingFang SC", "Source Han Sans SC",
-    "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-}
-
-:root[data-theme="light"] .appTitleMain {
-  background: linear-gradient(135deg, #0f0f10 0%, #1d1d1f 55%, #3a3a3c 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-}
-
-:root[data-theme="dark"] .appTitleMain {
-  background: linear-gradient(135deg, #ffffff 0%, #f2f2f7 55%, #d1d1d6 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
 }
 
 .appTitleAccent {
-  font-size: 1.25rem;
-  font-weight: 800;
-  letter-spacing: 0;
-  background: linear-gradient(135deg, var(--accent-color) 0%, #5856d6 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  font-family: inherit;
+  color: var(--link-color);
 }
 
-:root[data-theme="light"] .appTitleAccent {
-  background: linear-gradient(135deg, #006edb 0%, #0a84ff 50%, #4f46e5 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
+@media (prefers-reduced-motion: no-preference) {
+  .headerActions button[aria-busy="true"] svg {
+    animation: refresh 1s linear infinite;
+  }
 }
 
-:root[data-theme="dark"] .appTitleAccent {
-  background: linear-gradient(135deg, #64d2ff 0%, #0a84ff 50%, #5e5ce6 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
+@keyframes refresh {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .headerActions {
@@ -172,8 +139,11 @@
 .errorMessage {
   background: var(--bg-card);
   color: var(--text-primary);
-  padding: 1rem 1.25rem;
-  margin: 0.75rem 1rem;
+  padding: 0.5rem 1rem;
+  max-height: 4.5rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 0 calc(var(--card-gap) * 1.5) 0.25rem;
   border-radius: 12px;
   border: 1px solid var(--error-border);
   box-shadow: var(--shadow-sm);

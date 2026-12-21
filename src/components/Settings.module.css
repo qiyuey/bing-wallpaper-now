@@ -15,7 +15,7 @@
   --settings-message-font-size: 0.8125rem;
   --settings-row-gap: 0.5rem;
 
-  margin-bottom: 1.125rem;
+  margin-bottom: 0.875rem;
 }
 
 .settingsGroup:last-child {
@@ -23,12 +23,12 @@
 }
 
 .settingsGroup + .settingsGroup {
-  padding-top: 1.125rem;
+  padding-top: 0.875rem;
   border-top: 1px solid var(--border-secondary);
 }
 
 .groupTitle {
-  margin: 0 0 0.5rem;
+  margin: 0 0 0.375rem;
   color: var(--text-primary);
   font-size: 0.9375rem;
   font-weight: 650;
@@ -45,17 +45,22 @@
   padding: 0.25rem 0;
 }
 
+label.settingRow,
+label.label {
+  cursor: pointer;
+}
+
 .settingBlock {
   padding: 0.125rem 0;
 }
 
 .settingBlock + .settingBlock {
-  margin-top: 0.625rem;
+  margin-top: 0.5rem;
 }
 
 .settingControl {
-  width: 17rem;
-  flex: 0 0 17rem;
+  width: min(17rem, 63%);
+  flex: none;
 }
 
 .label {
@@ -130,13 +135,6 @@
         (var(--settings-switch-thumb-inset) * 2)
     )
   );
-}
-
-.switch:focus-visible {
-  outline: none;
-  box-shadow:
-    inset 0 0 0 1px rgba(0, 0, 0, 0.04),
-    0 0 0 3px rgba(0, 122, 255, 0.14);
 }
 
 .label > span {
@@ -257,8 +255,8 @@
 .controlButton.controlButton {
   height: var(--settings-button-height);
   min-height: var(--settings-button-height);
-  width: 4.5rem;
-  padding: 0 0.75rem;
+  width: 5.375rem;
+  padding: 0 0.375rem;
   border-radius: 8px;
   font-size: var(--settings-control-font-size);
   line-height: 1.2;
@@ -274,7 +272,7 @@
 
 .settingLabelActions {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: nowrap;
   gap: 0.375rem;
   min-width: 0;
@@ -286,8 +284,10 @@
 
 .inlineLinkButton.inlineLinkButton {
   display: inline-flex;
-  align-items: baseline;
-  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.125rem;
+  flex: 0 0 5.5em;
   min-height: auto;
   margin: 0;
   padding: 0 0.25rem;
@@ -310,14 +310,14 @@
   gap: 0.375rem;
 }
 
-.notificationTestButton.notificationTestButton {
-  width: auto;
-  min-width: 7.5rem;
-  height: auto;
-  min-height: var(--settings-button-height);
-  padding-block: 0.45rem;
-  white-space: normal;
-  text-align: center;
+.inlineActions .restoreButton {
+  margin-top: 0;
+  padding-inline: 0.25rem;
+}
+
+.inlineLinkButton.inlineLinkButton:disabled {
+  opacity: 1;
+  color: var(--text-secondary);
 }
 
 .dirInfo {
@@ -331,81 +331,92 @@
   font-weight: 400;
   color: var(--text-secondary);
   border: 1px solid var(--border-secondary);
-  display: flex;
-  align-items: center;
+  line-height: calc(var(--settings-field-height) - 2px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   box-sizing: border-box;
 }
 
-.hint {
+.hint,
+.mktWarning {
+  min-height: 1.5rem;
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
   font-size: var(--settings-supporting-font-size);
-  font-weight: 400;
-  color: var(--text-tertiary);
-  margin-top: 0.125rem;
   line-height: 1.35;
-  display: block;
+  color: var(--text-secondary);
 }
 
 .version {
   font-size: 0.75rem;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-weight: 400;
 }
 
 .mktWarning {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  margin-top: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 8px;
-  background: var(--warning-bg);
-  border: 1px solid var(--warning-border);
-  color: var(--warning-color);
-  font-size: var(--settings-message-font-size);
-  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.mktWarning::before {
+  content: "";
+  flex: none;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: var(--warning-color);
 }
 
 .btnDismiss {
-  flex-shrink: 0;
-  background: none;
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-left: auto;
+  border-radius: 6px;
+  background: transparent;
   border: none;
-  color: inherit;
+  color: var(--text-secondary);
   cursor: pointer;
-  font-size: 0.875rem;
-  padding: 0 0.25rem;
-  opacity: 0.6;
-  transition: opacity var(--motion-duration-press) ease;
+  font-size: 1rem;
+  line-height: 1;
 }
 
 .btnDismiss:hover {
-  opacity: 1;
+  background: var(--bg-button-hover);
+  color: var(--text-primary);
 }
 
-.transferSuccess {
-  margin-top: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 8px;
-  background: var(--success-bg);
-  border: 1px solid var(--success-border);
-  color: var(--success-color);
-  font-size: var(--settings-message-font-size);
-  line-height: 1.4;
-  white-space: pre-line;
+.transferResult {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding-right: 0.375rem;
+  overflow: visible;
+  line-height: 1.25;
+  color: var(--text-primary);
 }
 
-.transferError {
-  margin-top: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 8px;
-  background: var(--error-bg);
-  border: 1px solid var(--error-border);
-  color: var(--error-color);
-  font-size: var(--settings-message-font-size);
-  line-height: 1.4;
+.transferResult span {
+  min-width: 0;
+  max-height: 100%;
+  overflow-y: auto;
   white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.transferResult span[role="alert"] {
+  border-inline-start: 2px solid var(--warning-color);
+  padding-inline-start: 0.5rem;
+}
+
+.notificationFeedback {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 @media (max-width: 480px) {

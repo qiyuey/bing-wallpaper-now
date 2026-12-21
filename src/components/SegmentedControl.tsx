@@ -6,10 +6,12 @@ import {
   useCallback,
   type ReactNode,
 } from "react";
+import { cn } from "../utils/cn";
 import styles from "./SegmentedControl.module.css";
 
 interface SegmentedControlProps<T extends string> {
-  name?: string;
+  name: string;
+  label: string;
   options: { value: T; label: ReactNode }[];
   value: T;
   onChange: (value: T) => void;
@@ -17,6 +19,7 @@ interface SegmentedControlProps<T extends string> {
 
 export function SegmentedControl<T extends string>({
   name,
+  label,
   options,
   value,
   onChange,
@@ -68,7 +71,12 @@ export function SegmentedControl<T extends string>({
   }, [updateIndicator]);
 
   return (
-    <div className={styles.container} ref={containerRef}>
+    <div
+      className={styles.container}
+      role="radiogroup"
+      aria-label={label}
+      ref={containerRef}
+    >
       <div
         className={styles.indicator}
         style={{
@@ -79,7 +87,7 @@ export function SegmentedControl<T extends string>({
       {options.map((opt) => (
         <label
           key={opt.value}
-          className={`${styles.option} ${opt.value === value ? styles.active : ""}`}
+          className={cn(styles.option, opt.value === value && styles.active)}
         >
           <input
             type="radio"

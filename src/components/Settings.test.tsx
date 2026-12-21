@@ -1,18 +1,16 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, screen, fireEvent, waitFor } from "@testing-library/react";
 import { renderWithI18n } from "../test/test-utils";
 import { Settings } from "./Settings";
 import { ThemeProvider } from "../contexts/ThemeContext";
 import * as dialog from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
 import * as useSettingsModule from "../hooks/useSettings";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings } from "../types";
 
 vi.mock("@tauri-apps/api/core");
 vi.mock("@tauri-apps/plugin-dialog");
-vi.mock("@tauri-apps/plugin-opener");
 
 // Helper to render with ThemeProvider and I18nProvider
 const renderWithTheme = (component: React.ReactElement) => {
@@ -172,17 +170,61 @@ describe("Settings", () => {
     });
   });
 
-  it("should send a test notification below the notification setting", async () => {
+  it("shows inline confirmation for 2.5 seconds and suppresses duplicate previews", async () => {
     renderWithTheme(<Settings onClose={mockOnClose} />);
+    const button = await screen.findByRole("button", { name: "预览" });
+    let finish!: () => void;
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("发送中");
+      fireEvent.click(button);
+      await act(async () => finish());
+      expect(button).toHaveTextContent("已发送");
+      expect(
+        button.querySelector('svg[aria-hidden="true"]'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("已发送");
+      expect(button).toBeDisabled();
+      act(() => vi.advanceTimersByTime(2499));
+      expect(button).toHaveTextContent("已发送");
+      act(() => vi.advanceTimersByTime(1));
+      expect(button).toHaveTextContent("预览");
+      expect(button).toBeEnabled();
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(
+            ([cmd]) => cmd === "send_test_wallpaper_notification",
+          ),
+      ).toHaveLength(1);
+      expect(mockUpdateSettings).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    const button = await screen.findByRole("button", {
-      name: /^预览$/i,
-    });
+  it("offers inline retry with the failure reason on hover and for assistive technology", async () => {
+    renderWithTheme(<Settings onClose={mockOnClose} />);
+    const button = await screen.findByRole("button", { name: "预览" });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("没有可用壁纸"));
     fireEvent.click(button);
+    const retry = await screen.findByRole("button", { name: "重试" });
+    expect(retry).toBe(button);
+    expect(retry).toHaveAttribute("title", "预览通知发送失败。 没有可用壁纸");
+    expect(screen.getByRole("status")).toHaveTextContent("没有可用壁纸");
+    expect(retry).toBeEnabled();
 
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("send_test_wallpaper_notification");
-    });
+    fireEvent.click(retry);
+    await screen.findByRole("button", { name: "已发送" });
+    expect(button).not.toHaveAttribute("title");
+    expect(screen.getByRole("status")).not.toHaveTextContent("没有可用壁纸");
   });
 
   it("should toggle launch at startup checkbox", async () => {
@@ -233,7 +275,10 @@ describe("Settings", () => {
     const mockOpen = vi.fn().mockResolvedValue("/new/folder");
     vi.mocked(dialog.open).mockImplementation(mockOpen);
 
-    renderWithTheme(<Settings onClose={mockOnClose} />);
+    const onLibraryChange = vi.fn();
+    renderWithTheme(
+      <Settings onClose={mockOnClose} onLibraryChange={onLibraryChange} />,
+    );
 
     const selectButton = await screen.findByText(
       /更改/i,
@@ -248,6 +293,7 @@ describe("Settings", () => {
           save_directory: "/new/folder",
         }),
       );
+      expect(onLibraryChange).toHaveBeenCalledOnce();
     });
   });
 
@@ -274,52 +320,9 @@ describe("Settings", () => {
   });
 
   it("should open current save directory when open button clicked", async () => {
-    const mockFolderPath = "/Users/Test/Pictures/BingWallpapers";
-    vi.mocked(invoke).mockImplementation((cmd: string) => {
-      if (cmd === "get_wallpaper_directory") {
-        return Promise.resolve(mockFolderPath);
-      }
-      if (cmd === "ensure_wallpaper_directory_exists") {
-        return Promise.resolve(undefined);
-      }
-      if (cmd === "get_settings") {
-        return Promise.resolve(mockSettings);
-      }
-      if (cmd === "get_market_status") {
-        return Promise.resolve({
-          requested_mkt: "zh-CN",
-          effective_mkt: "zh-CN",
-          is_mismatch: false,
-        });
-      }
-      if (cmd === "get_supported_mkts") {
-        return Promise.resolve([
-          {
-            region: "asia_pacific",
-            markets: [{ code: "zh-CN", label: "中国大陆" }],
-          },
-        ]);
-      }
-      if (cmd === "get_wallpaper_data_stats") {
-        return Promise.resolve(mockWallpaperDataStats);
-      }
-      return Promise.resolve(undefined);
-    });
-
     renderWithTheme(<Settings onClose={mockOnClose} />);
-
-    const openButton = await screen.findByText(
-      /^打开$/i,
-      {},
-      { timeout: 3000 },
-    );
-    fireEvent.click(openButton);
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("get_wallpaper_directory");
-      expect(invoke).toHaveBeenCalledWith("ensure_wallpaper_directory_exists");
-      expect(openPath).toHaveBeenCalledWith(mockFolderPath);
-    });
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    expect(invoke).toHaveBeenCalledWith("open_wallpaper_directory");
   });
 
   it("should handle folder selection error", async () => {
@@ -381,7 +384,10 @@ describe("Settings", () => {
       getDefaultDirectory: mockGetDefaultDirectory,
     });
 
-    renderWithTheme(<Settings onClose={mockOnClose} />);
+    const onLibraryChange = vi.fn();
+    renderWithTheme(
+      <Settings onClose={mockOnClose} onLibraryChange={onLibraryChange} />,
+    );
 
     // Wait for component to render
     await screen.findByText(/更改/i, {}, { timeout: 3000 });
@@ -397,6 +403,7 @@ describe("Settings", () => {
           save_directory: null,
         }),
       );
+      expect(onLibraryChange).toHaveBeenCalledOnce();
     });
   });
 
@@ -440,7 +447,7 @@ describe("Settings", () => {
 
   it("should toggle language selection", async () => {
     const mockSetLanguage = vi.fn();
-    const mockOnLanguageChange = vi.fn();
+    const mockOnLibraryChange = vi.fn();
 
     // Mock useI18n hook
     vi.doMock("../i18n/I18nContext", () => ({
@@ -451,10 +458,7 @@ describe("Settings", () => {
     }));
 
     renderWithTheme(
-      <Settings
-        onClose={mockOnClose}
-        onLanguageChange={mockOnLanguageChange}
-      />,
+      <Settings onClose={mockOnClose} onLibraryChange={mockOnLibraryChange} />,
     );
 
     // Wait for component to render
@@ -471,6 +475,7 @@ describe("Settings", () => {
         }),
       );
     });
+    expect(mockOnLibraryChange).not.toHaveBeenCalled();
   });
 
   it("should handle settings update error", async () => {
@@ -585,7 +590,7 @@ describe("Settings", () => {
     });
 
     // 应有 dismiss 按钮
-    expect(screen.getByLabelText("dismiss")).toBeInTheDocument();
+    expect(screen.getByLabelText("关闭市场提示")).toBeInTheDocument();
   });
 
   it("should not show mkt mismatch warning when no mismatch", async () => {
@@ -595,7 +600,7 @@ describe("Settings", () => {
     await screen.findByText(/更改/i, {}, { timeout: 3000 });
 
     // 不应有 dismiss 按钮（即没有告警）
-    expect(screen.queryByLabelText("dismiss")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("关闭市场提示")).not.toBeInTheDocument();
   });
 
   it("should dismiss mkt mismatch warning when dismiss button is clicked", async () => {
@@ -627,12 +632,16 @@ describe("Settings", () => {
 
     renderWithTheme(<Settings onClose={mockOnClose} />);
 
-    const dismissButton = await screen.findByLabelText("dismiss");
+    const dismissButton = await screen.findByLabelText("关闭市场提示");
     fireEvent.click(dismissButton);
+    expect(screen.getByRole("combobox", { name: "壁纸市场" })).toHaveFocus();
+    expect(
+      screen.getByText("壁纸来源与界面语言可分别设置。"),
+    ).toBeInTheDocument();
 
     // 点击 dismiss 后告警消失
     await waitFor(() => {
-      expect(screen.queryByLabelText("dismiss")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("关闭市场提示")).not.toBeInTheDocument();
     });
   });
 
@@ -646,15 +655,12 @@ describe("Settings", () => {
       callOrder.push("updateSettings");
     });
 
-    const mockOnLanguageChange = vi.fn(() => {
-      callOrder.push("onLanguageChange");
+    const mockOnLibraryChange = vi.fn(() => {
+      callOrder.push("onLibraryChange");
     });
 
     renderWithTheme(
-      <Settings
-        onClose={mockOnClose}
-        onLanguageChange={mockOnLanguageChange}
-      />,
+      <Settings onClose={mockOnClose} onLibraryChange={mockOnLibraryChange} />,
     );
 
     await screen.findByText(/更改/i, {}, { timeout: 3000 });
@@ -665,11 +671,11 @@ describe("Settings", () => {
 
     // 等待两个回调都执行完成
     await waitFor(() => {
-      expect(mockOnLanguageChange).toHaveBeenCalled();
+      expect(mockOnLibraryChange).toHaveBeenCalled();
     });
 
-    // 验证顺序：updateSettings 必须在 onLanguageChange 之前
-    expect(callOrder).toEqual(["updateSettings", "onLanguageChange"]);
+    // 验证顺序：updateSettings 必须在 onLibraryChange 之前
+    expect(callOrder).toEqual(["updateSettings", "onLibraryChange"]);
   });
 
   it("should update mkt setting when market dropdown is changed", async () => {
@@ -757,6 +763,28 @@ describe("Settings", () => {
     });
   });
 
+  it("keeps the transfer result in the statistics row and blocks overlapping transfers", async () => {
+    let finish!: (dir: string | null) => void;
+    vi.mocked(dialog.open).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderWithTheme(<Settings onClose={mockOnClose} />);
+    const exportButton = await screen.findByRole("button", { name: "导出" });
+    const importButton = screen.getByRole("button", { name: "导入" });
+    fireEvent.click(importButton);
+    expect(importButton).toHaveAttribute("aria-busy", "true");
+    expect(exportButton).toBeDisabled();
+    fireEvent.click(exportButton);
+    expect(dialog.open).toHaveBeenCalledOnce();
+    await act(async () => finish(null));
+    expect(importButton).toBeEnabled();
+    expect(exportButton).toBeEnabled();
+    expect(screen.getByText(/3 张壁纸 ·/)).toBeInTheDocument();
+  });
+
   it("should show success message after successful import", async () => {
     vi.mocked(dialog.open).mockResolvedValue("/import/source");
     mockInvokeWith((cmd) => {
@@ -786,6 +814,10 @@ describe("Settings", () => {
       expect(screen.getByText(/新增 35 条/)).toBeInTheDocument();
       expect(screen.getByText(/更新 7 条/)).toBeInTheDocument();
     });
+    expect(screen.queryByText(/3 张壁纸 ·/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "显示壁纸统计" }));
+    expect(screen.queryByText(/新增 35 条/)).toBeNull();
+    expect(screen.getByText(/3 张壁纸 ·/)).toBeInTheDocument();
   });
 
   it("should show up-to-date message when nothing changed", async () => {
@@ -989,7 +1021,7 @@ describe("Settings", () => {
     fireEvent.click(exportButton);
 
     await waitFor(() => {
-      expect(screen.getByText(/2 张图片复制失败/)).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("2 张图片复制失败");
       expect(
         screen.queryByText(/目标目录数据已是最新/),
       ).not.toBeInTheDocument();

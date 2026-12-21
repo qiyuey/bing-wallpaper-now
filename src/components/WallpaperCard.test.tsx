@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, screen, fireEvent, waitFor } from "@testing-library/react";
 import { renderWithI18n } from "../test/test-utils";
 import { WallpaperCard } from "./WallpaperCard";
 import type { LocalWallpaper } from "../types";
+import { invoke } from "@tauri-apps/api/core";
 import * as eventModule from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -14,12 +15,12 @@ vi.mock("@tauri-apps/api/core", () => {
     };
   };
   return {
-    invoke: (cmd: string, args?: unknown) => {
+    invoke: vi.fn((cmd: string, args?: unknown) => {
       if (globalWindow && globalWindow.__TAURI_INTERNALS__) {
         return globalWindow.__TAURI_INTERNALS__.invoke(cmd, args);
       }
       return Promise.resolve(undefined);
-    },
+    }),
     convertFileSrc: vi.fn((path: string) => `asset://localhost/${path}`),
   };
 });
@@ -112,7 +113,7 @@ describe("WallpaperCard", () => {
     expect(screen.getByText(description)).toHaveAttribute("title", description);
   });
 
-  it("should call openUrl when image container is clicked", async () => {
+  it("opens Bing only from the explicit source action", async () => {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
 
     renderWithI18n(
@@ -123,7 +124,7 @@ describe("WallpaperCard", () => {
       />,
     );
 
-    const imageContainer = screen.getByTitle("点击查看详情");
+    const imageContainer = screen.getByTitle("在 Bing 查看");
     fireEvent.click(imageContainer);
 
     expect(openUrl).toHaveBeenCalledWith(mockWallpaper.copyright_link);
@@ -140,36 +141,21 @@ describe("WallpaperCard", () => {
       />,
     );
 
-    const imageContainer = screen.getByTitle("点击查看详情");
-    fireEvent.click(imageContainer);
-
-    // Should not throw error
-    expect(screen.getByText("测试壁纸")).toBeInTheDocument();
+    expect(screen.queryByTitle("在 Bing 查看")).not.toBeInTheDocument();
+    fireEvent.load(screen.getByAltText("测试壁纸"));
+    fireEvent.click(screen.getByRole("button", { name: /预览壁纸/ }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("测试地点 (测试作者)");
   });
 
   it("should show loading state initially", () => {
-    // 使用唯一的 end_date，确保不会被缓存
-    const uniqueWallpaper = {
-      ...mockWallpaper,
-      end_date: `20240102${Date.now()}`,
-    };
-
-    const { container } = renderWithI18n(
+    renderWithI18n(
       <WallpaperCard
-        wallpaper={uniqueWallpaper}
+        wallpaper={mockWallpaper}
         onSetWallpaper={mockOnSetWallpaper}
         wallpaperDirectory={mockWallpaperDirectory}
       />,
     );
-
-    // 初始状态下，如果图片未缓存，应该显示加载状态
-    // 文本是 "加载中..."（包含省略号）
-    // 使用 within 限制搜索范围到占位符容器
-    const placeholder = container.querySelector(
-      "[data-testid='placeholder-loading']",
-    ) as HTMLElement;
-    expect(placeholder).toBeInTheDocument();
-    expect(placeholder).toHaveTextContent(/加载中/i);
+    expect(screen.getByRole("status")).toHaveAccessibleName("加载中...");
   });
 
   it("should show error state when image fails to load", async () => {
@@ -238,30 +224,72 @@ describe("WallpaperCard", () => {
     const retryButton = screen.getByRole("button", { name: /重新加载/i });
     fireEvent.click(retryButton);
 
-    // Should show loading state again or retry the image
-    await waitFor(() => {
-      // 检查占位符中的加载文本
-      const placeholder = container.querySelector(
-        "[data-testid='placeholder-loading']",
-      ) as HTMLElement;
-      const retryButtonAfter = screen.queryByRole("button", {
-        name: /重新加载/i,
-      });
-      // Either loading state or retry button should be present
-      expect(placeholder || retryButtonAfter).toBeTruthy();
-    });
+    expect(await screen.findByRole("status")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(container.querySelector("img")?.src).toContain("?retry=1"),
+    );
   });
 
-  it("should handle image download event", async () => {
-    let eventCallback: ((event: { payload: string }) => void) | null = null;
-
-    vi.mocked(eventModule.listen).mockImplementation((event, callback) => {
-      if (event === "image-downloaded" && typeof callback === "function") {
-        eventCallback = callback as (event: { payload: string }) => void;
-      }
-      return Promise.resolve(mockUnlisten);
+  it("shows a bounded failure when a download event is missed and recovers on success", async () => {
+    let completed!: (event: { payload: string }) => void;
+    vi.mocked(eventModule.listen).mockImplementation(async (name, cb) => {
+      if (name === "image-downloaded") completed = cb as typeof completed;
+      return mockUnlisten;
     });
+    vi.useFakeTimers();
+    try {
+      renderWithI18n(
+        <WallpaperCard
+          wallpaper={mockWallpaper}
+          onSetWallpaper={mockOnSetWallpaper}
+          wallpaperDirectory={mockWallpaperDirectory}
+        />,
+      );
+      fireEvent.error(screen.getByAltText("测试壁纸"));
+      act(() => vi.advanceTimersByTime(10000));
+      expect(screen.getByText("加载失败")).toBeInTheDocument();
+      act(() => completed({ payload: "20240102_ja-JP_0123456789abcdef.jpg" }));
+      expect(screen.getByText("加载失败")).toBeInTheDocument();
+      act(() => completed({ payload: "20240102.jpg" }));
+      expect(screen.getByAltText("测试壁纸").getAttribute("src")).toContain(
+        "retry=1",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
+  it("only shows errors for the matching market file and retries without applying", async () => {
+    const file_name = "20240102_zh-CN_0123456789abcdef.jpg";
+    let failed!: (event: { payload: string }) => void;
+    vi.mocked(eventModule.listen).mockImplementation(async (name, cb) => {
+      if (name === "image-download-failed") failed = cb as typeof failed;
+      return mockUnlisten;
+    });
+    renderWithI18n(
+      <WallpaperCard
+        wallpaper={{ ...mockWallpaper, file_name }}
+        onSetWallpaper={mockOnSetWallpaper}
+        wallpaperDirectory={mockWallpaperDirectory}
+      />,
+    );
+    act(() => failed({ payload: file_name.replace("zh-CN", "en-US") }));
+    expect(screen.queryByText("加载失败")).toBeNull();
+    act(() => failed({ payload: file_name }));
+    fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
+    await screen.findByAltText("测试壁纸");
+    expect(invoke).toHaveBeenCalledWith("retry_wallpaper_download", {
+      filePath: mockWallpaperDirectory + "/" + file_name,
+    });
+    expect(mockOnSetWallpaper).not.toHaveBeenCalled();
+  });
+
+  it("keeps retry available when the initial image error follows a download failure", async () => {
+    let failed!: (event: { payload: string }) => void;
+    vi.mocked(eventModule.listen).mockImplementation(async (name, cb) => {
+      if (name === "image-download-failed") failed = cb as typeof failed;
+      return mockUnlisten;
+    });
     renderWithI18n(
       <WallpaperCard
         wallpaper={mockWallpaper}
@@ -269,49 +297,71 @@ describe("WallpaperCard", () => {
         wallpaperDirectory={mockWallpaperDirectory}
       />,
     );
-
-    // Simulate image download event
-    if (eventCallback !== null) {
-      const callback: (event: { payload: string }) => void = eventCallback;
-      callback({ payload: mockWallpaper.end_date });
-    }
-
-    await waitFor(() => {
-      // Should trigger retry
-      const image = screen.getByAltText("测试壁纸");
-      expect(image).toBeInTheDocument();
+    const image = await screen.findByAltText("测试壁纸");
+    act(() => {
+      failed({ payload: "20240102.jpg" });
+      fireEvent.error(image);
     });
+    expect(screen.getByRole("button", { name: "重新加载" })).toBeEnabled();
   });
 
-  it("should not react to download event for different wallpaper", async () => {
-    let eventCallback: ((event: { payload: string }) => void) | null = null;
-
-    vi.mocked(eventModule.listen).mockImplementation((event, callback) => {
-      if (event === "image-downloaded" && typeof callback === "function") {
-        eventCallback = callback as (event: { payload: string }) => void;
-      }
-      return Promise.resolve(mockUnlisten);
+  it("keeps the image loaded by the download event when the retry command resolves later", async () => {
+    let completed!: (event: { payload: string }) => void;
+    vi.mocked(eventModule.listen).mockImplementation(async (name, cb) => {
+      if (name === "image-downloaded") completed = cb as typeof completed;
+      return mockUnlisten;
     });
-
-    const { container } = renderWithI18n(
+    renderWithI18n(
       <WallpaperCard
         wallpaper={mockWallpaper}
         onSetWallpaper={mockOnSetWallpaper}
         wallpaperDirectory={mockWallpaperDirectory}
       />,
     );
-
-    // Simulate download event for different date
-    if (eventCallback !== null) {
-      const callback: (event: { payload: string }) => void = eventCallback;
-      callback({ payload: "20240102" });
-    }
-
-    // Should not change state
-    await waitFor(() => {
-      expect(container).toBeInTheDocument();
+    const image = await screen.findByAltText("测试壁纸");
+    fireEvent.load(image);
+    fireEvent.error(image);
+    let finish!: () => void;
+    const result = new Promise<void>((resolve) => {
+      finish = resolve;
     });
+    vi.mocked(invoke).mockReturnValueOnce(result);
+    fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
+    act(() => completed({ payload: "20240102.jpg" }));
+    const downloaded = screen.getByAltText("测试壁纸");
+    fireEvent.load(downloaded);
+    await act(async () => {
+      finish();
+      await result;
+    });
+    expect(screen.getByAltText("测试壁纸")).toBe(downloaded);
+    expect(screen.getByRole("button", { name: "设置壁纸" })).toBeEnabled();
   });
+
+  it.each([
+    ["20240102_zh-CN_0123456789abcdefr.jpg", undefined, true],
+    ["20240102r.jpg", "20240102r.jpg", true],
+    ["20240102.jpg", undefined, false],
+    ["20240102_en-US_0123456789abcdef.jpg", undefined, false],
+  ])(
+    "identifies the current image %s without assuming date equality",
+    (current, legacy, expected) => {
+      renderWithI18n(
+        <WallpaperCard
+          wallpaper={{
+            ...mockWallpaper,
+            file_name: "20240102_zh-CN_0123456789abcdef.jpg",
+            legacy_file_name: legacy,
+          }}
+          onSetWallpaper={mockOnSetWallpaper}
+          wallpaperDirectory={mockWallpaperDirectory}
+          currentPath={mockWallpaperDirectory + "/" + current}
+        />,
+      );
+      fireEvent.load(screen.getByAltText("测试壁纸"));
+      expect(!!screen.queryByText("当前壁纸")).toBe(expected);
+    },
+  );
 
   it("should disable button when loading", () => {
     renderWithI18n(
@@ -322,21 +372,7 @@ describe("WallpaperCard", () => {
       />,
     );
 
-    // 如果图片未缓存，初始状态应该是加载中，按钮应该被禁用
-    // 但如果图片已缓存，则初始状态不是加载中
-    // 为了确保测试可靠，我们需要检查两种情况：
-    const button = screen.getByRole("button");
-    const buttonText = button.textContent || "";
-
-    // 如果按钮显示 "加载中..."，则应该被禁用
-    if (buttonText.includes("加载中")) {
-      expect(button).toBeDisabled();
-      expect(buttonText).toMatch(/加载中/i);
-    } else {
-      // 如果图片已缓存，按钮应该启用并显示 "设置壁纸"
-      expect(button).not.toBeDisabled();
-      expect(buttonText).toMatch(/设置壁纸/i);
-    }
+    expect(screen.getByRole("button", { name: /加载中/ })).toBeDisabled();
   });
 
   it("should enable button when image is loaded", async () => {
@@ -390,7 +426,7 @@ describe("WallpaperCard", () => {
       />,
     );
 
-    const imageContainer = screen.getByTitle("点击查看详情");
+    const imageContainer = screen.getByTitle("在 Bing 查看");
     fireEvent.click(imageContainer);
 
     await waitFor(() => {

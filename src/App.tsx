@@ -2,7 +2,6 @@ import {
   useState,
   useEffect,
   useCallback,
-  useRef,
   useMemo,
   type CSSProperties,
 } from "react";
@@ -15,7 +14,6 @@ import { showSystemNotification } from "./utils/notification";
 import { LocalWallpaper, getWallpaperFilePath } from "./types";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { version } from "../package.json";
 import { getStandardIconProps } from "./config/icons";
 import { useI18n } from "./i18n/I18nContext";
@@ -28,7 +26,10 @@ import btnStyles from "./styles/buttons.module.css";
 import glassStyles from "./styles/liquid-glass.module.css";
 
 function toAssetPath(filePath: string): string {
-  return filePath.trim().replace(/\\/g, "/");
+  return filePath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/\/\?\//, "");
 }
 
 function toAssetUrl(filePath: string): string | null {
@@ -41,9 +42,10 @@ function toAssetUrl(filePath: string): string | null {
 function App() {
   const {
     localWallpapers,
+    wallpaperDirectory,
     loading,
     error,
-    fetchLocalWallpapers,
+    reloadLibrary,
     setDesktopWallpaper,
     forceUpdate,
     lastUpdateTime,
@@ -53,51 +55,35 @@ function App() {
   const { t } = useI18n();
   const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
-  const [showEmptyState, setShowEmptyState] = useState(false);
-  const [wallpaperDirectory, setWallpaperDirectory] = useState<string>("");
+  const [applyingPath, setApplyingPath] = useState("");
+  const [failedPath, setFailedPath] = useState("");
   const [currentWallpaperPath, setCurrentWallpaperPath] = useState<string>("");
-  const [ambientBackgroundUrl, setAmbientBackgroundUrl] = useState<
-    string | null
-  >(null);
-  const { updateInfo, setUpdateInfo } = useUpdateCheck();
+  const [desktopImageUrl, setDesktopImageUrl] = useState<string | null>(null);
+  const [firstImageUrl, setFirstImageUrl] = useState<string | null>(null);
+  const { updateInfo, dismissUpdate } = useUpdateCheck();
 
-  const ambientBackgroundCandidate = useMemo(() => {
-    const currentWallpaperUrl = toAssetUrl(currentWallpaperPath);
-    if (currentWallpaperUrl) return currentWallpaperUrl;
-
-    const first = localWallpapers[0];
-    if (!first || !wallpaperDirectory) return null;
-    const filePath = getWallpaperFilePath(wallpaperDirectory, first.end_date);
-    if (!filePath) return null;
-
-    return toAssetUrl(filePath);
-  }, [currentWallpaperPath, localWallpapers, wallpaperDirectory]);
-
+  // The desktop can be outside the gallery. For the gallery fallback, reuse
+  // the first card's loaded URL, including its download/retry revision.
   useEffect(() => {
-    if (!ambientBackgroundCandidate) return;
+    const desktopUrl = toAssetUrl(currentWallpaperPath);
+    if (!desktopUrl) return;
 
-    let cancelled = false;
     const image = new window.Image();
-    image.onload = () => {
-      if (!cancelled) {
-        setAmbientBackgroundUrl(ambientBackgroundCandidate);
-      }
-    };
+    image.onload = () => setDesktopImageUrl(desktopUrl);
     image.onerror = () => {
-      console.error(
-        "Failed to preload ambient background:",
-        ambientBackgroundCandidate,
-      );
+      console.error("Failed to preload ambient background:", desktopUrl);
     };
-    image.src = ambientBackgroundCandidate;
+    image.src = desktopUrl;
 
     return () => {
-      cancelled = true;
       image.onload = null;
       image.onerror = null;
     };
-  }, [ambientBackgroundCandidate]);
+  }, [currentWallpaperPath]);
 
+  const ambientBackgroundUrl =
+    (currentWallpaperPath && desktopImageUrl) ||
+    (localWallpapers.length ? firstImageUrl : null);
   const ambientBgStyle = useMemo(() => {
     if (!ambientBackgroundUrl) return undefined;
     return {
@@ -108,23 +94,17 @@ function App() {
   const refreshCurrentWallpaperPath = useCallback(async () => {
     try {
       const path = await invoke<string | null>("get_current_wallpaper_path");
-      if (typeof path === "string" && path.trim()) {
-        setCurrentWallpaperPath(path);
-      }
+      setCurrentWallpaperPath(typeof path === "string" ? path : "");
     } catch (err) {
       console.error("Failed to get current wallpaper path:", err);
     }
   }, []);
 
-  // 获取壁纸目录
   useEffect(() => {
-    invoke<string>("get_wallpaper_directory")
-      .then(setWallpaperDirectory)
-      .catch((err) => console.error("Failed to get wallpaper directory:", err));
-  }, []);
-
-  useEffect(() => {
-    refreshCurrentWallpaperPath();
+    void refreshCurrentWallpaperPath();
+    window.addEventListener("focus", refreshCurrentWallpaperPath);
+    return () =>
+      window.removeEventListener("focus", refreshCurrentWallpaperPath);
   }, [refreshCurrentWallpaperPath]);
 
   useEffect(() => {
@@ -162,9 +142,7 @@ function App() {
   // 打开下载目录
   const handleOpenFolder = useCallback(async () => {
     try {
-      const folderPath = await invoke<string>("get_wallpaper_directory");
-      await invoke("ensure_wallpaper_directory_exists");
-      await openPath(folderPath);
+      await invoke("open_wallpaper_directory");
     } catch (err) {
       console.error("Failed to open folder:", err);
       await showSystemNotification(
@@ -180,109 +158,55 @@ function App() {
     onOpenFolder: handleOpenFolder,
   });
 
-  // 键盘快捷键支持（使用 ref 避免频繁重新绑定事件监听器）
-  const showSettingsRef = useRef(showSettings);
-  const showAboutRef = useRef(showAbout);
-  const updateInfoRef = useRef(updateInfo);
-
-  useEffect(() => {
-    showSettingsRef.current = showSettings;
-    showAboutRef.current = showAbout;
-    updateInfoRef.current = updateInfo;
-  }, [showSettings, showAbout, updateInfo]);
-
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Esc 键关闭模态框
-      if (e.key === "Escape") {
-        if (showSettingsRef.current) {
-          setShowSettings(false);
-          e.preventDefault();
-        } else if (showAboutRef.current) {
-          setShowAbout(false);
-          e.preventDefault();
-        } else if (updateInfoRef.current) {
-          setUpdateInfo(null);
-          e.preventDefault();
-        }
-      }
-
-      // Cmd/Ctrl + , 打开设置
       if ((e.metaKey || e.ctrlKey) && e.key === ",") {
-        setShowSettings(true);
         e.preventDefault();
+        if (!document.querySelector("dialog[open]")) setShowSettings(true);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [setUpdateInfo]);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
-  // 处理设置壁纸
   const handleSetWallpaper = async (wallpaper: LocalWallpaper) => {
+    if (applyingPath) return;
+    const filePath = getWallpaperFilePath(
+      wallpaperDirectory,
+      wallpaper.end_date,
+      wallpaper.file_name,
+    );
+    setFailedPath("");
+    setApplyingPath(filePath);
     try {
-      // 动态生成 file_path
-      let filePath = getWallpaperFilePath(
-        wallpaperDirectory,
-        wallpaper.end_date,
-      );
-
-      // 如果路径为空，说明目录还未加载完成，重新获取目录
-      if (!filePath || filePath.trim() === "") {
-        const dir = await invoke<string>("get_wallpaper_directory");
-        setWallpaperDirectory(dir);
-        filePath = getWallpaperFilePath(dir, wallpaper.end_date);
-        if (!filePath || filePath.trim() === "") {
-          throw new Error(t("wallpaperDirectoryError"));
-        }
-      }
-
-      // 异步设置，不阻塞 UI
+      if (!filePath) throw new Error(t("wallpaperDirectoryError"));
       await setDesktopWallpaper(filePath);
       setCurrentWallpaperPath(filePath);
-      await showSystemNotification(t("setWallpaper"), t("wallpaperSetSuccess"));
     } catch (err) {
-      console.error("Failed to set wallpaper:", err);
-      await showSystemNotification(
-        t("wallpaperError"),
-        `${t("wallpaperError")}: ${String(err)}`,
-      );
+      setFailedPath(filePath);
+      await showSystemNotification(t("wallpaperError"), String(err));
+      return;
+    } finally {
+      setApplyingPath("");
     }
+    await showSystemNotification(t("setWallpaper"), t("wallpaperSetSuccess"));
   };
 
-  // 刷新壁纸列表与触发后端更新
   const handleRefresh = async () => {
-    setShowEmptyState(false);
-    await fetchLocalWallpapers();
     try {
       await forceUpdate(true);
       await refreshCurrentWallpaperPath();
     } catch (err) {
       console.error("Force update failed:", err);
-      await showSystemNotification(t("wallpaperError"), String(err));
-    } finally {
-      setShowEmptyState(true);
+      await showSystemNotification(t("refreshFailed"), String(err));
     }
   };
 
-  // 语言切换时的刷新（强制更新）
-  const handleLanguageChangeRefresh = async () => {
-    setShowEmptyState(false);
-    try {
-      // 先立即刷新一次列表，显示当前语言的现有数据
-      await fetchLocalWallpapers(true);
-      // 然后触发强制更新，下载新语言的壁纸数据
-      await forceUpdate(true);
-      await refreshCurrentWallpaperPath();
-      // 更新完成后会通过 wallpaper-updated 事件自动刷新列表
-    } catch (err) {
-      console.error("Language change refresh failed:", err);
-      await showSystemNotification(t("wallpaperError"), String(err));
-    } finally {
-      setShowEmptyState(true);
-    }
+  const handleLibraryChange = () => {
+    setFailedPath("");
+    setFirstImageUrl(null);
+    reloadLibrary();
   };
 
   return (
@@ -314,6 +238,8 @@ function App() {
         <div className={styles.headerActions}>
           <button
             onClick={handleRefresh}
+            disabled={loading}
+            aria-busy={loading}
             className={cn(btnStyles.btn, btnStyles.btnIcon)}
             aria-label={t("refresh")}
           >
@@ -342,21 +268,30 @@ function App() {
               strokeLinecap="round"
               strokeLinejoin="round"
             >
-              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+              <circle cx="12" cy="12" r="3" />
+              <path d="M9.5 3.5 10 2h4l.5 1.5a2.5 2.5 0 0 0 3.1 1.8l1.6-.3 2 3.5-1.1 1.2a3.1 3.1 0 0 0 0 4.6l1.1 1.2-2 3.5-1.6-.3a2.5 2.5 0 0 0-3.1 1.8L14 22h-4l-.5-1.5a2.5 2.5 0 0 0-3.1-1.8l-1.6.3-2-3.5 1.1-1.2a3.1 3.1 0 0 0 0-4.6L2.8 8.5l2-3.5 1.6.3a2.5 2.5 0 0 0 3.1-1.8Z" />
             </svg>
             <span className={btnStyles.btnTooltip}>{t("settings")}</span>
           </button>
         </div>
       </header>
 
-      {error && <div className={styles.errorMessage}>{error}</div>}
+      {error && (
+        <div role="alert" className={styles.errorMessage}>
+          {error}
+        </div>
+      )}
 
       <main className={styles.appMain}>
         <WallpaperGrid
           wallpapers={localWallpapers}
+          onFirstImageReady={setFirstImageUrl}
           onSetWallpaper={handleSetWallpaper}
           loading={loading}
-          showEmptyState={showEmptyState}
+          onRefresh={handleRefresh}
+          applyingPath={applyingPath}
+          failedPath={failedPath}
+          currentPath={toAssetPath(currentWallpaperPath)}
           wallpaperDirectory={wallpaperDirectory}
         />
       </main>
@@ -365,7 +300,7 @@ function App() {
         <Settings
           onClose={() => setShowSettings(false)}
           version={version}
-          onLanguageChange={handleLanguageChangeRefresh}
+          onLibraryChange={handleLibraryChange}
         />
       )}
 
@@ -378,8 +313,7 @@ function App() {
           version={updateInfo.version}
           body={updateInfo.body}
           update={updateInfo.update}
-          onClose={() => setUpdateInfo(null)}
-          onIgnore={() => setUpdateInfo(null)}
+          onClose={dismissUpdate}
         />
       )}
     </div>

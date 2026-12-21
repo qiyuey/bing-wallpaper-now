@@ -1,242 +1,268 @@
-import { memo, useCallback, useMemo, useState, useEffect } from "react";
+import { memo, useEffect, useState } from "react";
 import { LocalWallpaper, getWallpaperFilePath } from "../types";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useI18n } from "../i18n/I18nContext";
 import { showSystemNotification } from "../utils/notification";
+import { createSafeUnlisten } from "../utils/eventListener";
+import { Modal } from "./Modal";
 import styles from "./WallpaperCard.module.css";
+import glassStyles from "../styles/liquid-glass.module.css";
 import spinnerStyles from "../styles/spinner.module.css";
 
-interface WallpaperCardProps {
+export interface WallpaperActionState {
+  currentPath?: string;
+  applyingPath?: string;
+  failedPath?: string;
+}
+
+interface WallpaperCardProps extends WallpaperActionState {
   wallpaper: LocalWallpaper;
+  onImageReady?: (url: string) => void;
   onSetWallpaper: (wallpaper: LocalWallpaper) => void;
   wallpaperDirectory: string;
 }
 
-// 图片加载成功缓存（组件外部，避免重复加载）
-const loadedImagesCache = new Set<string>();
+type ImageState = "loading" | "waiting" | "retrying" | "ready" | "error";
 
-// 使用 memo 优化，只在 props 变化时重新渲染
-// 自定义比较函数，确保 wallpaper.title 和 wallpaper.copyright 变化时也会重新渲染
-export const WallpaperCard = memo(
-  function WallpaperCard({
-    wallpaper,
-    onSetWallpaper,
+export const WallpaperCard = memo(function WallpaperCard(
+  props: WallpaperCardProps,
+) {
+  const { wallpaperDirectory, wallpaper } = props;
+  const filePath = getWallpaperFilePath(
     wallpaperDirectory,
-  }: WallpaperCardProps) {
-    const { t } = useI18n();
+    wallpaper.end_date,
+    wallpaper.file_name,
+  );
+  // Changing the market or directory invalidates all outstanding image requests.
+  return <CardContent key={filePath} {...props} filePath={filePath} />;
+});
 
-    // 动态生成 file_path
-    const filePath = useMemo(
-      () => getWallpaperFilePath(wallpaperDirectory, wallpaper.end_date),
-      [wallpaperDirectory, wallpaper.end_date],
+function CardContent({
+  wallpaper,
+  onImageReady,
+  onSetWallpaper,
+  filePath,
+  currentPath,
+  applyingPath,
+  failedPath,
+}: WallpaperCardProps & { filePath: string }) {
+  const { t } = useI18n();
+  const [imageState, setImageState] = useState<ImageState>(
+    filePath ? "loading" : "error",
+  );
+  const [revision, setRevision] = useState(0);
+  const [preview, setPreview] = useState(false);
+  const {
+    title,
+    copyright,
+    copyright_link: link,
+    end_date: date,
+    file_name: fileName,
+  } = wallpaper;
+  const subtitle =
+    copyright.match(/^([^(]+?)(?:\s*\([^)]*\))?$/)?.[1].trim() ?? copyright;
+  const src = filePath && convertFileSrc(filePath);
+  const imageUrl = revision ? `${src}?retry=${revision}` : src;
+  const ready = imageState === "ready";
+  const error = imageState === "error";
+  const current =
+    !!filePath &&
+    (currentPath === filePath ||
+      currentPath === filePath.replace(/\.jpg$/, "r.jpg") ||
+      (wallpaper.legacy_file_name &&
+        currentPath ===
+          filePath.slice(0, filePath.lastIndexOf("/") + 1) +
+            wallpaper.legacy_file_name));
+  const applying = !!filePath && applyingPath === filePath;
+  const failed = !!filePath && failedPath === filePath;
+
+  // A list may arrive before the background download finishes. Bound the wait
+  // when an event was missed (e.g. while this virtual row was unmounted).
+  useEffect(() => {
+    if (imageState !== "waiting") return;
+    const timeout = window.setTimeout(() => setImageState("error"), 10000);
+    return () => window.clearTimeout(timeout);
+  }, [imageState]);
+
+  useEffect(() => {
+    const listeners = [
+      listen<string>("image-downloaded", ({ payload }) => {
+        if (payload !== (fileName ?? `${date}.jpg`)) return;
+        setImageState("loading");
+        setRevision((n) => n + 1);
+      }),
+      listen<string>("image-download-failed", ({ payload }) => {
+        if (payload !== (fileName ?? `${date}.jpg`)) return;
+        setImageState((state) => (state === "ready" ? state : "error"));
+      }),
+    ];
+    return () => {
+      for (const listener of listeners) {
+        void listener
+          .then((fn) => createSafeUnlisten(fn)())
+          .catch((err) => console.warn("Image event cleanup failed", err));
+      }
+    };
+  }, [date, fileName]);
+
+  async function retry() {
+    setImageState("retrying");
+    try {
+      await invoke("retry_wallpaper_download", { filePath });
+      // A new download emits image-downloaded before this command resolves.
+      // Only start the reload here if the file was already on disk.
+      setRevision((n) => (n === revision ? n + 1 : n));
+      setImageState((state) => (state === "retrying" ? "loading" : state));
+    } catch {
+      setImageState("error");
+    }
+  }
+
+  async function openSource() {
+    try {
+      await openUrl(link);
+    } catch (err) {
+      console.error("Failed to open link:", err);
+      await showSystemNotification(t("error"), String(err));
+    }
+  }
+
+  const action =
+    current && ready && !failed && !applying ? (
+      <span className={glassStyles.imageControl} role="status">
+        <svg
+          aria-hidden="true"
+          width="15"
+          height="15"
+          viewBox="0 0 16 16"
+          fill="none"
+        >
+          <path
+            d="m3 8 3 3 7-7"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+        {t("currentWallpaper")}
+      </span>
+    ) : (
+      <button
+        className={glassStyles.imageControl}
+        disabled={(!ready && !error) || !!applyingPath}
+        aria-busy={applying}
+        onClick={error ? retry : () => onSetWallpaper(wallpaper)}
+      >
+        {error
+          ? t("retry")
+          : !ready
+            ? t("loading")
+            : applying
+              ? t("applyingWallpaper")
+              : failed
+                ? t("retryApply")
+                : t("setWallpaper")}
+      </button>
     );
 
-    // 检查图片是否已加载过
-    const isImageCached = loadedImagesCache.has(filePath);
-
-    const [imageLoading, setImageLoading] = useState(!isImageCached);
-    const [imageError, setImageError] = useState(false);
-    const [retryCount, setRetryCount] = useState(0);
-    const [waitingForDownload, setWaitingForDownload] =
-      useState(!isImageCached); // 是否正在等待后端下载
-
-    // 当图片路径变化时重置状态（但如果图片已缓存则不重置）
-    useEffect(() => {
-      const isCached = loadedImagesCache.has(filePath);
-      setImageLoading(!isCached);
-      setImageError(false);
-      setRetryCount(0);
-      setWaitingForDownload(!isCached);
-    }, [filePath]);
-
-    // 监听后端下载完成事件，自动重新加载对应的图片
-    useEffect(() => {
-      const unlisten = listen<string>("image-downloaded", (event) => {
-        // 下载完成的事件 payload 是 end_date
-        if (event.payload === wallpaper.end_date) {
-          // 清除缓存，强制浏览器重新加载图片
-          loadedImagesCache.delete(filePath);
-          setWaitingForDownload(false); // 标记已收到下载通知
-          setImageLoading(true);
-          setImageError(false);
-          setRetryCount((prev) => prev + 1);
-        }
-      });
-
-      return () => {
-        unlisten.then((fn) => fn());
-      };
-    }, [filePath, wallpaper.end_date]);
-
-    // 使用 useCallback 避免函数重新创建
-    const handleImageClick = useCallback(async () => {
-      if (wallpaper.copyright_link) {
-        try {
-          await openUrl(wallpaper.copyright_link);
-        } catch (err) {
-          console.error("Failed to open link:", err);
-          await showSystemNotification(t("error"), String(err));
-        }
-      }
-    }, [wallpaper.copyright_link, t]);
-
-    const handleSetWallpaper = useCallback(() => {
-      onSetWallpaper(wallpaper);
-    }, [wallpaper, onSetWallpaper]);
-
-    const handleImageLoad = useCallback(() => {
-      setImageLoading(false);
-      setImageError(false);
-      setWaitingForDownload(false); // 图片加载成功，不再等待
-      // 将成功加载的图片路径加入缓存
-      loadedImagesCache.add(filePath);
-    }, [filePath]);
-
-    const handleImageError = useCallback(() => {
-      // 图片加载失败，可能是文件还未下载完成（UHD图片较大，下载时间较长）
-      // 如果还在等待后端下载，则保持加载状态，不显示错误
-      // 只有在收到下载通知后加载失败，才显示错误
-      if (!waitingForDownload) {
-        setImageLoading(false);
-        setImageError(true);
-      }
-      // 否则保持 imageLoading=true，继续显示加载中状态
-    }, [waitingForDownload]);
-
-    // 手动重试加载（仅在真正加载失败时使用，比如文件已下载但前端加载出错）
-    const handleManualRetry = useCallback(() => {
-      setImageLoading(true);
-      setImageError(false);
-      setRetryCount((prev) => prev + 1);
-      // 从缓存中移除失败的图片，允许重新加载
-      loadedImagesCache.delete(filePath);
-    }, [filePath]);
-
-    // 解析标题和副标题（使用 useMemo 缓存结果）
-    const { title, subtitle } = useMemo(() => {
-      const title = wallpaper.title;
-      const copyright = wallpaper.copyright;
-
-      // 从 copyright 中提取括号外的内容作为副标题
-      const match = copyright.match(/^([^(]+?)(?:\s*\(([^)]+)\))?$/);
-      const subtitle = match ? match[1].trim() : copyright;
-
-      return { title, subtitle };
-    }, [wallpaper.title, wallpaper.copyright]);
-
-    // 将本地文件路径转换为前端可访问的 URL（使用 useMemo 缓存）
-    // 注意：包含 retryCount 作为查询参数，强制浏览器在重试时重新加载图片
-    const imageUrl = useMemo(() => {
-      // 如果路径为空，返回空字符串（不渲染图片）
-      if (!filePath || filePath.trim() === "") {
-        return "";
-      }
-
-      // 确保路径格式正确（Windows 路径需要转换为正斜杠）
-      const normalizedPath = filePath.replace(/\\/g, "/");
-      const baseUrl = convertFileSrc(normalizedPath);
-      // 添加 retryCount 作为查询参数，确保浏览器不会使用缓存的损坏图片
-      // 仅在 retryCount > 0 时添加（首次加载不需要）
-      return retryCount > 0 ? `${baseUrl}?retry=${retryCount}` : baseUrl;
-    }, [filePath, retryCount]);
-
-    return (
-      <div className={styles.cardShell}>
-        <div className={styles.card}>
-          <div
-            className={styles.imageContainer}
-            onClick={handleImageClick}
-            title={t("clickToViewDetails")}
-          >
-            {imageError ? (
-              <div className={styles.imagePlaceholder}>
-                <p className={styles.placeholderErrorText}>
-                  {t("imageLoadError")}
-                </p>
-                <p className={styles.placeholderHintText}>
-                  {t("imageLoadErrorHint")}
-                </p>
-              </div>
-            ) : (
-              <>
-                {imageLoading && (
-                  <div className={styles.imagePlaceholder}>
-                    <div
-                      className={spinnerStyles.spinner}
-                      data-testid="spinner"
-                    ></div>
-                    <p
-                      className={styles.placeholderLoadingText}
-                      data-testid="placeholder-loading"
-                    >
-                      {t("loading")}
-                    </p>
-                  </div>
-                )}
-                {imageUrl && (
-                  <img
-                    key={`${filePath}-${retryCount}`}
-                    src={imageUrl}
-                    alt={title}
-                    className={styles.image}
-                    onLoad={handleImageLoad}
-                    onError={handleImageError}
-                    style={{ display: imageLoading ? "none" : "block" }}
-                  />
-                )}
-              </>
-            )}
-            <div className={styles.actions}>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (imageError) {
-                    handleManualRetry();
-                  } else {
-                    handleSetWallpaper();
-                  }
-                }}
-                className={styles.actionButton}
-                disabled={imageLoading}
-                title={
-                  imageLoading
-                    ? t("loading")
-                    : imageError
-                      ? t("retry")
-                      : t("setWallpaper")
-                }
-              >
-                {imageLoading
-                  ? t("loading")
-                  : imageError
-                    ? t("retry")
-                    : t("setWallpaper")}
-              </button>
+  return (
+    <div className={styles.cardShell}>
+      <div className={styles.card}>
+        <div className={styles.imageContainer}>
+          {!ready && (
+            <div className={styles.imagePlaceholder}>
+              {error ? (
+                <>
+                  <p className={styles.placeholderErrorText}>
+                    {t("imageLoadError")}
+                  </p>
+                  <p className={styles.placeholderHintText}>
+                    {t("imageLoadErrorHint")}
+                  </p>
+                </>
+              ) : (
+                <div
+                  className={spinnerStyles.spinner}
+                  role="status"
+                  aria-label={t("loading")}
+                  data-testid="spinner"
+                />
+              )}
             </div>
-          </div>
-          <div className={styles.info}>
-            <h3 className={styles.title}>{title}</h3>
-            {subtitle && (
-              <p className={styles.subtitle} title={subtitle}>
-                {subtitle}
-              </p>
-            )}
-          </div>
+          )}
+          {imageUrl && !error && imageState !== "retrying" && (
+            <button
+              className={styles.previewButton}
+              disabled={!ready}
+              aria-label={`${t("previewWallpaper")} · ${title}`}
+              onClick={() => setPreview(true)}
+            >
+              <img
+                key={imageUrl}
+                src={imageUrl}
+                alt={title}
+                className={styles.image}
+                onLoad={() => {
+                  setImageState("ready");
+                  onImageReady?.(imageUrl);
+                }}
+                onError={() => {
+                  // The backend failure can arrive before this initial load
+                  // error, in the same React batch. Preserve its retry action.
+                  setImageState((state) =>
+                    state === "loading" && !revision ? "waiting" : "error",
+                  );
+                }}
+              />
+            </button>
+          )}
+          <div className={styles.actions}>{action}</div>
+        </div>
+        <div className={styles.info}>
+          <h2 className={styles.title} title={title}>
+            {title}
+          </h2>
+          {subtitle && (
+            <p className={styles.subtitle} title={subtitle}>
+              {subtitle}
+            </p>
+          )}
+          {link && (
+            <button
+              className={styles.source}
+              onClick={openSource}
+              title={t("viewOnBing")}
+              aria-label={`${t("viewOnBing")} · ${title}`}
+            >
+              <svg
+                aria-hidden="true"
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M14 4h6v6m0-6L10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
-    );
-  },
-  (prevProps, nextProps) => {
-    // 自定义比较函数：只有当关键字段变化时才重新渲染
-    // 比较 wallpaper 的关键字段，确保 title 和 copyright 变化时能重新渲染
-    return (
-      prevProps.wallpaper.end_date === nextProps.wallpaper.end_date &&
-      prevProps.wallpaper.title === nextProps.wallpaper.title &&
-      prevProps.wallpaper.copyright === nextProps.wallpaper.copyright &&
-      prevProps.wallpaperDirectory === nextProps.wallpaperDirectory &&
-      prevProps.onSetWallpaper === nextProps.onSetWallpaper
-    );
-  },
-);
+      {preview && (
+        <Modal title={title} onClose={() => setPreview(false)} size="preview">
+          <img className={styles.previewImage} src={imageUrl} alt={title} />
+          <div className={styles.previewFooter}>
+            <p>{copyright}</p>
+            {action}
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

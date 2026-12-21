@@ -1,27 +1,36 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useLayoutEffect, useRef } from "react";
 import { useI18n } from "../i18n/I18nContext";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
-import { Update, DownloadEvent } from "@tauri-apps/plugin-updater";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { showSystemNotification } from "../utils/notification";
+import { closeUpdate } from "../utils/closeUpdate";
 import { cn } from "../utils/cn";
+import { Modal } from "./Modal";
 import styles from "./UpdateDialog.module.css";
-import modalStyles from "../styles/modal.module.css";
 import btnStyles from "../styles/buttons.module.css";
-
-interface DownloadProgress {
-  contentLength?: number;
-  downloaded: number;
-  percent: number | null;
-}
 
 interface UpdateDialogProps {
   version: string;
   body?: string;
   update: Update;
   onClose: () => void;
-  onIgnore: () => void;
+  onIgnore?: () => void;
+}
+
+type Phase =
+  | "ready"
+  | "ignoring"
+  | "downloading"
+  | "installing"
+  | "restarting"
+  | "restartFailed";
+
+function isLocked(phase: Phase) {
+  return (
+    phase === "installing" || phase === "restarting" || phase === "ignoring"
+  );
 }
 
 export function UpdateDialog({
@@ -31,201 +40,246 @@ export function UpdateDialog({
   onIgnore,
 }: UpdateDialogProps) {
   const { t } = useI18n();
-  const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [downloadComplete, setDownloadComplete] = useState(false);
-  const cancelledRef = useRef(false);
+  const [phase, renderPhase] = useState<Phase>("ready");
+  const phaseRef = useRef<Phase>("ready");
+  // A native callback can resolve before React commits the next button state.
+  const setPhase = (next: Phase) => {
+    phaseRef.current = next;
+    renderPhase(next);
+  };
+  const [percent, setPercent] = useState<number | null>(null);
+  const [error, setError] = useState<{
+    label: "downloadFailed" | "installFailed" | "restartFailed";
+    details: string;
+  } | null>(null);
+  const cancelled = useRef(false);
+  const downloading = phase === "downloading";
+  const restartFailed = phase === "restartFailed";
+  const locked = isLocked(phase);
 
-  const releaseUrl = `https://github.com/qiyuey/bing-wallpaper-now/releases/tag/${version}`;
+  useLayoutEffect(() => {
+    cancelled.current = false;
+    return () => {
+      if (cancelled.current) return;
+      cancelled.current = true;
+      if (phaseRef.current === "ready") {
+        // StrictMode immediately remounts the same dialog in development.
+        queueMicrotask(() => {
+          if (cancelled.current) closeUpdate(update);
+        });
+      }
+    };
+  }, [update]);
+
+  const handleClose = () => {
+    const current = phaseRef.current;
+    if (cancelled.current || isLocked(current)) return;
+    cancelled.current = true;
+    // Tauri cannot abort an in-flight download. Release its bytes once it settles.
+    if (current === "ready") closeUpdate(update);
+    onClose();
+  };
 
   const handleViewRelease = async () => {
     try {
-      await openUrl(releaseUrl);
+      await openUrl(
+        `https://github.com/qiyuey/bing-wallpaper-now/releases/tag/${version}`,
+      );
     } catch (err) {
       console.error("Failed to open release URL:", err);
       await showSystemNotification(t("error"), String(err));
     }
   };
 
-  const handleDownloadAndInstall = useCallback(async () => {
-    setDownloading(true);
-    setDownloadError(null);
-    setProgress(null);
-    cancelledRef.current = false;
-
+  const restart = async () => {
+    setPhase("restarting");
+    setError(null);
     try {
-      let downloaded = 0;
-      let contentLength: number | undefined;
+      await relaunch();
+    } catch (err) {
+      setError({
+        label: "restartFailed",
+        details: err instanceof Error ? err.message : String(err),
+      });
+      setPhase("restartFailed");
+    }
+  };
 
-      await update.downloadAndInstall((event: DownloadEvent) => {
+  const handleDownloadAndInstall = async () => {
+    if (phaseRef.current !== "ready" || cancelled.current) return;
+    setPhase("downloading");
+    setError(null);
+    setPercent(null);
+    let downloaded = 0;
+    let contentLength: number | undefined;
+    try {
+      await update.download((event) => {
+        if (cancelled.current) return;
         switch (event.event) {
           case "Started":
             contentLength = event.data.contentLength;
-            setProgress({ contentLength, downloaded: 0, percent: 0 });
+            setPercent(contentLength ? 0 : null);
             break;
           case "Progress":
             downloaded += event.data.chunkLength;
-            setProgress({
-              contentLength,
-              downloaded,
-              percent: contentLength
-                ? (downloaded / contentLength) * 100
-                : null,
-            });
+            if (contentLength)
+              setPercent(
+                Math.min(100, Math.round((downloaded / contentLength) * 100)),
+              );
             break;
           case "Finished":
-            setProgress((prev) => (prev ? { ...prev, percent: 100 } : prev));
+            setPercent(100);
             break;
         }
       });
-
-      if (cancelledRef.current) return;
-
-      setDownloadComplete(true);
-
-      await relaunch();
     } catch (err) {
-      if (cancelledRef.current) return;
-      console.error("Failed to download/install update:", err);
-      setDownloadError(String(err));
-      setProgress(null);
-      setDownloading(false);
+      if (!cancelled.current) {
+        setError({
+          label: "downloadFailed",
+          details: err instanceof Error ? err.message : String(err),
+        });
+        setPhase("ready");
+      }
+      return;
+    } finally {
+      if (cancelled.current) closeUpdate(update);
     }
-  }, [update]);
 
-  const handleCancelDownload = useCallback(() => {
-    cancelledRef.current = true;
-    setDownloading(false);
-    setProgress(null);
-    onClose();
-  }, [onClose]);
+    // From install() onward the package can no longer be cancelled.
+    if (cancelled.current) return;
+    setPhase("installing");
+    try {
+      await update.install();
+    } catch (err) {
+      if (cancelled.current) closeUpdate(update);
+      else {
+        setError({
+          label: "installFailed",
+          details: err instanceof Error ? err.message : String(err),
+        });
+        setPhase("ready");
+      }
+      return;
+    }
+    closeUpdate(update);
+    await restart();
+  };
 
   const handleIgnore = async () => {
+    if (phaseRef.current !== "ready" || cancelled.current) return;
+    setPhase("ignoring");
     try {
       await invoke("add_ignored_update_version", { version });
-      onIgnore();
-      onClose();
+      onIgnore?.();
     } catch (err) {
       console.error("Failed to ignore version:", err);
       await showSystemNotification(t("error"), String(err));
+    } finally {
+      closeUpdate(update);
       onClose();
     }
   };
 
-  const progressPercent =
-    progress?.percent != null ? Math.round(progress.percent) : null;
-  const statusText = downloadComplete
-    ? t("downloadComplete")
-    : progressPercent != null
-      ? t("downloadProgress").replace("{percent}", String(progressPercent))
-      : downloading
-        ? t("downloading")
-        : null;
+  const statusText = downloading
+    ? percent == null
+      ? t("downloading")
+      : t("downloadProgress").replace("{percent}", String(percent))
+    : phase === "installing" || phase === "restarting"
+      ? t(phase)
+      : null;
+  const secondaryButton = cn(
+    btnStyles.btn,
+    btnStyles.btnSecondary,
+    btnStyles.btnSmall,
+  );
 
   return (
-    <div className={modalStyles.overlay}>
-      <div className={modalStyles.modal} style={{ maxWidth: "580px" }}>
-        <div className={modalStyles.header}>
-          <div className={modalStyles.headerLeft}>
-            <h2>{t("updateAvailable")}</h2>
-          </div>
-          <button
-            onClick={downloading ? handleCancelDownload : onClose}
-            className={btnStyles.btnClose}
-            aria-label={t("close")}
-            disabled={downloadComplete}
-          >
-            ×
-          </button>
+    <Modal
+      title={t("updateAvailable")}
+      onClose={handleClose}
+      closeDisabled={locked}
+      size="large"
+    >
+      {(phase === "ready" || phase === "ignoring") && (
+        <div className={styles.message}>
+          <p>{t("updateAvailableMessage").replace("{version}", version)}</p>
         </div>
+      )}
 
-        <div className={modalStyles.body}>
-          <div className={styles.message}>
-            <p>{t("updateAvailableMessage").replace("{version}", version)}</p>
-          </div>
+      {statusText && (
+        <div className={styles.statusBlock} role="status">
+          <p className={styles.statusText}>{statusText}</p>
+          {downloading && (
+            <div
+              className={styles.progressTrack}
+              role="progressbar"
+              aria-label={t("downloading")}
+              aria-valuenow={percent ?? undefined}
+            >
+              <div
+                className={cn(
+                  styles.progressFill,
+                  percent == null && styles.progressFillIndeterminate,
+                )}
+                style={{ width: percent == null ? "40%" : `${percent}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
-          {statusText && (
-            <div className={styles.statusBlock}>
-              <p className={styles.statusText}>{statusText}</p>
-              {downloading && !downloadComplete && (
-                <div className={styles.progressTrack}>
-                  <div
-                    className={cn(
-                      styles.progressFill,
-                      progressPercent == null &&
-                        styles.progressFillIndeterminate,
-                    )}
-                    style={{
-                      width:
-                        progressPercent != null ? `${progressPercent}%` : "40%",
-                    }}
-                  />
-                </div>
+      {error && (
+        <div role="alert" className={styles.errorBox}>
+          <details>
+            <summary>{t(error.label)}</summary>
+            <p tabIndex={0}>{error.details}</p>
+          </details>
+        </div>
+      )}
+
+      {!locked && (
+        <div className={styles.actions}>
+          {downloading ? (
+            <button
+              onClick={handleClose}
+              className={secondaryButton}
+              type="button"
+            >
+              {t("cancelDownload")}
+            </button>
+          ) : (
+            <>
+              {!restartFailed && (
+                <button
+                  onClick={handleIgnore}
+                  className={secondaryButton}
+                  type="button"
+                >
+                  {t("ignoreThisVersion")}
+                </button>
               )}
-            </div>
-          )}
-
-          {downloadError && (
-            <div className={styles.errorBox}>
-              {t("downloadFailed")}: {downloadError}
-            </div>
-          )}
-
-          <div className={styles.actions}>
-            {downloading ? (
               <button
-                onClick={handleCancelDownload}
+                onClick={handleViewRelease}
+                className={secondaryButton}
+                type="button"
+              >
+                {t("viewRelease")}
+              </button>
+              <button
+                onClick={restartFailed ? restart : handleDownloadAndInstall}
                 className={cn(
                   btnStyles.btn,
-                  btnStyles.btnSecondary,
+                  btnStyles.btnPrimary,
                   btnStyles.btnSmall,
                 )}
                 type="button"
-                disabled={downloadComplete}
               >
-                {t("cancelDownload")}
+                {restartFailed ? t("retryRestart") : t("downloadAndInstall")}
               </button>
-            ) : (
-              <button
-                onClick={handleIgnore}
-                className={cn(
-                  btnStyles.btn,
-                  btnStyles.btnSecondary,
-                  btnStyles.btnSmall,
-                )}
-                type="button"
-              >
-                {t("ignoreThisVersion")}
-              </button>
-            )}
-            <button
-              onClick={handleViewRelease}
-              className={cn(
-                btnStyles.btn,
-                btnStyles.btnSecondary,
-                btnStyles.btnSmall,
-              )}
-              type="button"
-              disabled={downloading}
-            >
-              {t("viewRelease")}
-            </button>
-            <button
-              onClick={handleDownloadAndInstall}
-              className={cn(
-                btnStyles.btn,
-                btnStyles.btnPrimary,
-                btnStyles.btnSmall,
-              )}
-              type="button"
-              disabled={downloading}
-            >
-              {downloading ? t("downloading") : t("downloadAndInstall")}
-            </button>
-          </div>
+            </>
+          )}
         </div>
-      </div>
-    </div>
+      )}
+    </Modal>
   );
 }

@@ -77,7 +77,7 @@
   --bg-control-hover: rgba(120, 120, 128, 0.14);
 
   /* Modal - Mica-like: high opacity with tinted wallpaper bleed */
-  --bg-modal: rgba(255, 255, 255, 0.52);
+  --bg-modal: rgba(255, 255, 255, 0.91);
 
   /* Buttons */
   --bg-button: rgba(120, 120, 128, 0.08);
@@ -92,6 +92,7 @@
   --text-disabled: #aeaeb2;
 
   /* Accent - Apple Blue */
+  --link-color: #0058be;
   --accent-color: #007aff;
   --accent-hover: #0066d6;
   --accent-active: #004eaa;
@@ -151,7 +152,7 @@
   --bg-control-hover: rgba(120, 120, 128, 0.26);
 
   /* Modal */
-  --bg-modal: rgba(28, 28, 30, 0.65);
+  --bg-modal: rgba(28, 28, 30, 0.92);
 
   /* Buttons */
   --bg-button: rgba(120, 120, 128, 0.18);
@@ -166,6 +167,7 @@
   --text-disabled: #48484a;
 
   /* Accent */
+  --link-color: #80c9ff;
   --accent-color: #0a84ff;
   --accent-hover: #409cff;
   --accent-active: #64b5f6;

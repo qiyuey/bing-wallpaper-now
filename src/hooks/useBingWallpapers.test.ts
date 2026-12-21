@@ -362,4 +362,36 @@ describe("useBingWallpapers", () => {
     // Should be the same reference (no state update)
     expect(result.current.localWallpapers).toBe(firstWallpapers);
   });
+
+  it("ignores stale listings after a directory switch and updates same-date cache keys", async () => {
+    const row = {
+      d: "20240102",
+      t: "Same",
+      l: "https://example.test",
+      c: "Same",
+    };
+    let name = "20240102_zh-CN_0123456789abcdef.jpg";
+    let directory = "/old";
+    let resolveStale!: (rows: LocalWallpaperRaw[]) => void;
+    const stale = new Promise<LocalWallpaperRaw[]>((resolve) => {
+      resolveStale = resolve;
+    });
+    let delay = true;
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_wallpaper_directory") return directory;
+      if (cmd === "get_local_wallpapers")
+        return delay ? stale : [{ ...row, file_name: name }];
+      return [];
+    });
+    const { result } = renderHook(() => useBingWallpapers());
+    directory = "/new";
+    delay = false;
+    await act(() => result.current.fetchLocalWallpapers(true, true));
+    await act(async () => resolveStale([{ ...row, t: "Obsolete" }]));
+    expect(result.current.wallpaperDirectory).toBe("/new");
+    expect(result.current.localWallpapers[0].file_name).toBe(name);
+    name = "20240102_en-US_9876543210abcdef.jpg";
+    await act(() => result.current.fetchLocalWallpapers());
+    expect(result.current.localWallpapers[0].file_name).toBe(name);
+  });
 });

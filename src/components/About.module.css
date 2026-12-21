@@ -18,10 +18,8 @@
 
 .infoBox {
   margin-bottom: 1.25rem;
-  padding: 0.875rem 1rem;
-  border-radius: 10px;
-  text-align: left;
-  background: var(--bg-control);
+  padding-inline: 1rem;
+  text-align: center;
 }
 
 .description {
@@ -57,7 +55,7 @@
 }
 
 .copyright {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   margin-top: 1.25rem;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
