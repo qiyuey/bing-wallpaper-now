@@ -48,7 +48,7 @@ Vitest. `npm run check` adds formatting, lint, TypeScript and web E2E checks.
 | --- | --- | --- |
 | `npm run test:e2e:web` | Chromium, Vite, simulated Tauri IPC | Startup, refresh, retries, wallpaper application, notifications, settings, market changes, transfers and updates |
 | `npm run test:e2e:visual` | macOS 27 arm64, Chromium | Gallery controls, loading, empty and error states, settings, preview and update dialogs |
-| `npm run test:e2e:native` | macOS or Windows, Tauri WebView | Three launches, real IPC, tray menu handler, local HTTP, image decoding, on-disk migration and settings persistence |
+| `npm run test:e2e:native` | macOS or Windows, Tauri WebView | Six launches, real IPC, tray menu handler, local HTTP, image decoding, on-disk migration and settings persistence |
 
 ### Browser flows
 
@@ -84,6 +84,11 @@ npm run test:e2e:visual
 gh workflow run regression.yml -f visual_only=true
 ```
 
+To review a change on the hosted runner, dispatch with `visual_only=true` and
+`capture_visual=true`. This records the `visual-candidates` artifact without
+committing anything. Review the affected PNGs, include only approved references,
+then run again with capture disabled to verify the comparisons.
+
 ### Native regression
 
 The native script builds the production frontend and a debug Tauri executable
@@ -92,8 +97,8 @@ platform WebView. On Windows use the
 [WebView2 Runtime](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution).
 A dedicated bundle identifier, test feature and temporary working directory
 isolate the store, runtime data and gallery. Release builds exclude the test
-harness. Each launch checks the actual image, opens its preview, dispatches the
-tray settings action and verifies the displayed directory.
+harness. The first three launches check image previews, the tray settings action and
+the displayed directory. The last three use a gallery with overlapping markets.
 
 1. Migrate a v5 gallery to v6, preserve both JPEG orientations and an unrelated
    file, and remove the old date-only names.
@@ -102,6 +107,13 @@ tray settings action and verifies the displayed directory.
 3. Start in the empty directory, click Refresh and fetch the archive and JPEG
    from a loopback server. Preview a notification and confirm the original JPEG
    survives attachment handling and the previous gallery remains unchanged.
+4. Start with two dates in both zh-CN and en-US. Hold the second HTTP response
+   until the first old filename is gone. Verify that the pending original and
+   the v6 index still exist while waiting.
+5. Reopen the same gallery without downloads or file rewrites.
+6. Run Repair from Settings twice. Verify the progress event, recovery counts,
+   one shared image and two distinct images, then switch markets and check that
+   both galleries render without further network requests.
 
 The test intercepts notification delivery before any permission request.
 On macOS it simulates the system moving the disposable attachment. It blocks

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import {
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -12,6 +14,7 @@ import {
 } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -79,9 +82,48 @@ const photo = legacy.mkt["en-US"]["20250214"];
 const archiveURL = "/HPImageArchive.aspx?format=js&n=8&idx=0&mkt=en-US";
 const landscapeURL = photo.u + "_UHD.jpg";
 const portraitURL = photo.u + "_1080x1920.jpg";
+const overlap = join(root, "Overlapping markets");
+const dates = ["20250214", "20250213"];
+function marketEntries(market) {
+  return Object.fromEntries(
+    dates.map((d) => [
+      d,
+      {
+        ...photo,
+        d,
+        t: `${market} ${d}`,
+        u: `/th?id=OHR.Overlap_${market.toUpperCase()}${d}`,
+      },
+    ]),
+  );
+}
+const dualMarket = {
+  ...legacy,
+  mkt: { "zh-CN": marketEntries("zh-CN"), "en-US": marketEntries("en-US") },
+};
+const downloads = dates.map((d) => dualMarket.mkt["zh-CN"][d].u + "_UHD.jpg");
+const repairs = dates.map((d) => dualMarket.mkt["en-US"][d].u + "_UHD.jpg");
+const images = new Map([
+  [landscapeURL, "20250214.jpg"],
+  [portraitURL, "20250214r.jpg"],
+  [downloads[0], "20250214.jpg"],
+  [downloads[1], "20250213.jpg"],
+  [repairs[0], "20250214.jpg"], // Same bytes in both markets.
+  [repairs[1], "US-only.jpg"],
+]);
+const secondRequest = Promise.withResolvers();
 const server = createServer((request, response) => {
+  const firstRequest = !requests.includes(request.url);
   requests.push(request.url);
-  if (request.url === archiveURL) {
+  const image = images.get(request.url);
+  if (image) {
+    response.setHeader("Content-Type", "image/jpeg");
+    if (request.url === downloads[1] && firstRequest) {
+      secondRequest.resolve(response);
+    } else {
+      response.end(readFileSync(join(root, image)));
+    }
+  } else if (request.url === archiveURL) {
     response.setHeader("Content-Type", "application/json");
     response.end(
       JSON.stringify({
@@ -97,16 +139,6 @@ const server = createServer((request, response) => {
           },
         ],
       }),
-    );
-  } else if (request.url === landscapeURL || request.url === portraitURL) {
-    response.setHeader("Content-Type", "image/jpeg");
-    response.end(
-      readFileSync(
-        join(
-          root,
-          request.url === landscapeURL ? "20250214.jpg" : "20250214r.jpg",
-        ),
-      ),
     );
   } else {
     response.writeHead(404).end();
@@ -134,6 +166,13 @@ async function launch(phase) {
   assert.match(stdout, /BWN_NATIVE_E2E_OK/);
 }
 
+function snapshot(directory, names) {
+  return names.map((name) => [
+    name,
+    statSync(join(directory, name), { bigint: true }).mtimeNs,
+  ]);
+}
+
 function verifyGallery() {
   const names = readdirSync(gallery).sort();
   const landscape = names.find((name) =>
@@ -155,10 +194,90 @@ function verifyGallery() {
     readFileSync(join(root, "20250214r.jpg")),
   );
   assert.equal(readFileSync(join(gallery, "family.jpg"), "utf8"), "unrelated");
-  return names.map((name) => [
-    name,
-    statSync(join(gallery, name), { bigint: true }).mtimeNs,
-  ]);
+  return snapshot(gallery, names);
+}
+
+function writeSettings(directory, market) {
+  writeFileSync(
+    join(root, "settings.json"),
+    JSON.stringify({
+      app_settings: {
+        auto_update: false,
+        launch_at_startup: false,
+        save_directory: directory,
+        language: "en-US",
+        mkt: market,
+      },
+    }),
+  );
+}
+
+function verifyOverlap(stage) {
+  const { shared_images: aliases = {}, ...metadata } = JSON.parse(
+    readFileSync(join(overlap, "index.json"), "utf8"),
+  );
+  assert.deepEqual(metadata, { ...dualMarket, version: 6 });
+
+  // Pin the v6 names for these four URL bases, independently of the app.
+  const zhFirst = "20250214_zh-CN_481a87cc16c75406.jpg";
+  const usFirst = "20250214_en-US_d758bdd90421a3b4.jpg";
+  const zhSecond = "20250213_zh-CN_481a8acc16c7591f.jpg";
+  const usSecond = "20250213_en-US_d758bcd90421a201.jpg";
+  const expected = [
+    [aliases[zhFirst] ?? zhFirst, "20250214.jpg"],
+    [stage === "pending" ? "20250213.jpg" : zhSecond, "20250213.jpg"],
+  ];
+  if (stage === "repaired") {
+    // Either market may own the shared file, but only the identical pair can be merged.
+    assert.deepEqual(Object.entries(aliases).flat().sort(), [usFirst, zhFirst]);
+    expected.push([usSecond, "US-only.jpg"]);
+  } else {
+    assert.deepEqual(aliases, {});
+  }
+
+  const files = readdirSync(overlap).sort();
+  assert.deepEqual(
+    files,
+    [...expected.map(([name]) => name), "index.json"].sort(),
+  );
+  for (const [name, original] of expected) {
+    assert.deepEqual(
+      readFileSync(join(overlap, name)),
+      readFileSync(join(root, original)),
+    );
+  }
+  return snapshot(overlap, files);
+}
+
+async function checkIncrementalMigration() {
+  mkdirSync(overlap);
+  writeSettings(overlap, "zh-CN");
+  writeFileSync(join(overlap, "index.json"), JSON.stringify(dualMarket));
+  for (const date of dates) {
+    copyFileSync(join(root, date + ".jpg"), join(overlap, date + ".jpg"));
+  }
+  const start = requests.length;
+  const running = launch("overlap");
+  const response = await Promise.race([secondRequest.promise, running]);
+  assert.ok(response, "Expected a second download for overlapping markets");
+  try {
+    // Keep the second response pending until the first old name has been removed.
+    const old = join(overlap, dates[0] + ".jpg");
+    const deadline = Date.now() + 5000;
+    while (existsSync(old) && Date.now() < deadline) await delay(25);
+    assert.ok(
+      !existsSync(old),
+      `First old name still present while the second download is pending: ${readdirSync(overlap)}`,
+    );
+    verifyOverlap("pending");
+  } finally {
+    response.end(readFileSync(join(root, dates[1] + ".jpg")));
+    await running;
+  }
+  const migrated = verifyOverlap("migrated");
+  await launch("overlap");
+  assert.deepEqual(verifyOverlap("migrated"), migrated);
+  assert.deepEqual(requests.slice(start), downloads);
 }
 
 try {
@@ -168,18 +287,7 @@ try {
   mkdirSync(fresh);
   writeFileSync(join(gallery, "index.json"), JSON.stringify(legacy));
   writeFileSync(join(gallery, "family.jpg"), "unrelated");
-  writeFileSync(
-    join(root, "settings.json"),
-    JSON.stringify({
-      app_settings: {
-        auto_update: false,
-        launch_at_startup: false,
-        save_directory: gallery,
-        language: "en-US",
-        mkt: "en-US",
-      },
-    }),
-  );
+  writeSettings(gallery, "en-US");
   await launch("seed");
   const first = verifyGallery();
   await launch("reopen");
@@ -217,8 +325,14 @@ try {
     first,
     "Refresh changed the previous gallery",
   );
+  await checkIncrementalMigration();
+  const start = requests.length;
+  await launch("repair");
+  verifyOverlap("repaired");
+  // The second Repair and both market switches must use the repaired local files.
+  assert.deepEqual(requests.slice(start).sort(), [...repairs].sort());
   console.log(
-    "Native E2E passed: migration, restart, tray settings, directory change, first download, preview and notification attachment",
+    "Native E2E passed: migration, restart, tray settings, directory change, first download, preview, notification attachment, incremental cleanup and repeat repair across markets",
   );
 } finally {
   server.close();

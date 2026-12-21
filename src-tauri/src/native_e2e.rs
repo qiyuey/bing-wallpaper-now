@@ -8,7 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Config, Manager};
+use tauri::{AppHandle, Config, Listener, Manager};
 
 /// Only populated for an isolated debug application. The host is always loopback.
 pub(super) static BING_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -26,12 +26,12 @@ pub(super) fn enabled(config: &Config) -> bool {
 
 /// The runner launches the binary with a fresh temporary working directory.
 pub(super) fn gallery() -> PathBuf {
-    if env::var("BWN_NATIVE_E2E").as_deref() == Ok("fresh") {
-        return fresh_gallery();
+    let root = env::current_dir().expect("missing E2E working directory");
+    match env::var("BWN_NATIVE_E2E").as_deref() {
+        Ok("fresh") => fresh_gallery(),
+        Ok("overlap" | "repair") => root.join("Overlapping markets"),
+        _ => root.join("E2E 图库"),
     }
-    env::current_dir()
-        .expect("missing E2E working directory")
-        .join("E2E 图库")
 }
 
 /// Check isolation before plugins, windows or IPC start. Never reseed on restart.
@@ -62,6 +62,10 @@ pub(super) fn prepare(config: &Config) -> Result<bool> {
         .expect("already initialized");
     match phase.as_deref().and_then(|s| s.to_str()) {
         Some("seed") => {
+            image::RgbImage::from_pixel(16, 9, image::Rgb([205, 120, 25]))
+                .save(root.join("20250213.jpg"))?;
+            image::RgbImage::from_pixel(32, 18, image::Rgb([135, 218, 122]))
+                .save(root.join("US-only.jpg"))?;
             for (name, width, height) in [("20250214.jpg", 16, 9), ("20250214r.jpg", 9, 16)] {
                 let original = root.join(name);
                 image::RgbImage::from_pixel(width, height, image::Rgb([50, 140, 220]))
@@ -69,7 +73,7 @@ pub(super) fn prepare(config: &Config) -> Result<bool> {
                 fs::copy(original, gallery().join(name))?;
             }
         }
-        Some("reopen") => {}
+        Some("reopen" | "overlap" | "repair") => {}
         Some("fresh") => ensure!(
             fs::read_dir(gallery())?.next().is_none(),
             "expected an empty gallery"
@@ -135,7 +139,47 @@ fn check_webview(app: &AppHandle) -> Result<()> {
             thread::sleep(Duration::from_millis(100));
         }
     };
+    let open_settings = |market: &str| -> Result<()> {
+        let settings = app.state::<tauri::menu::MenuEvent>();
+        crate::tray::handle_menu_event(app, settings.inner().clone());
+        let expected = serde_json::to_string(&gallery())?;
+        wait_for(
+            "open-settings and persisted gallery path",
+            &format!(
+                r#"document.querySelector("dialog[open] select")?.value === "{market}"
+            && document.querySelector("dialog[open]").textContent.includes({expected})"#
+            ),
+        )?;
+        Ok(())
+    };
     let phase = env::var("BWN_NATIVE_E2E")?;
+    if matches!(phase.as_str(), "overlap" | "repair") {
+        wait_for(
+            "both zh-CN downloads decoded",
+            r#"["20250214", "20250213"].every(date => {
+                const image = document.querySelector(`button:enabled img[src*="${date}_zh-CN_"]`);
+                return image?.complete && image.naturalWidth === 16 && image.naturalHeight === 9;
+            })"#,
+        )?;
+        if phase == "repair" {
+            open_settings("zh-CN")?;
+            // Local responses can finish before a WebView paint. Check the real IPC event.
+            let (tx, rx) = mpsc::channel();
+            let listener = app.listen("wallpaper-repair-progress", move |event| {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                    let _ = tx.send(value);
+                }
+            });
+            check_repair(&wait_for)?;
+            app.unlisten(listener);
+            ensure!(
+                rx.try_iter()
+                    .any(|event| event["completed"] == 1 && event["total"] == 2),
+                "missing repair progress at 1/2"
+            );
+        }
+        return Ok(());
+    }
     if phase == "fresh" {
         wait_for(
             "empty gallery and enabled refresh",
@@ -170,16 +214,7 @@ fn check_webview(app: &AppHandle) -> Result<()> {
         "preview to close",
         "!document.querySelector('dialog[open]')",
     )?;
-    let settings = app.state::<tauri::menu::MenuEvent>();
-    crate::tray::handle_menu_event(app, settings.inner().clone());
-    let expected = serde_json::to_string(&gallery())?;
-    wait_for(
-        "open-settings and persisted gallery path",
-        &format!(
-            r#"document.querySelector("dialog[open] select")?.value === "en-US"
-            && document.querySelector("dialog[open]").textContent.includes({expected})"#
-        ),
-    )?;
+    open_settings("en-US")?;
     if phase == "reopen" {
         // Use the same settings command as the folder picker. The next process must read it back.
         tauri::async_runtime::block_on(async {
@@ -209,6 +244,53 @@ fn check_webview(app: &AppHandle) -> Result<()> {
             "notification sent confirmation",
             r#"[...document.querySelectorAll('dialog[open] button')]
             .some(button => button.textContent.trim() === "Sent")"#,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_repair(wait_for: &dyn Fn(&str, &str) -> Result<()>) -> Result<()> {
+    for result in [
+        r#"[...document.querySelectorAll('dialog[open] [role="status"]')]
+          .some(node => node.textContent.includes("2 recovered")
+              && node.textContent.includes("1 duplicate removed"))"#,
+        r#"[...document.querySelectorAll('dialog[open] [role="status"]')]
+          .some(node => node.textContent.includes("No repairs needed"))"#,
+    ] {
+        wait_for(
+            "enabled Repair button",
+            r#"(() => {
+            const repair = [...document.querySelectorAll('dialog[open] button:enabled')]
+                .find(button => button.textContent.trim() === "Repair");
+            if (!repair) return false;
+            repair.click();
+            return true;
+        })()"#,
+        )?;
+        wait_for("repair result", result)?;
+    }
+
+    // Both markets share the first image. The second image has a different width in each.
+    for (market, width) in [("en-US", 32), ("zh-CN", 16)] {
+        wait_for(
+            "market selection",
+            &format!(
+                r#"(() => {{
+            const select = document.querySelector('dialog[open] select:enabled');
+            if (!select) return false;
+            select.value = "{market}";
+            select.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return true;
+        }})()"#
+            ),
+        )?;
+        wait_for(
+            "both repaired cards after market switch",
+            &format!(
+                r#"document.querySelector('dialog[open] select')?.value === "{market}"
+            && document.querySelector('button:enabled img[alt="{market} 20250214"]')?.naturalWidth === 16
+            && document.querySelector('button:enabled img[alt="{market} 20250213"]')?.naturalWidth === {width}"#
+            ),
         )?;
     }
     Ok(())

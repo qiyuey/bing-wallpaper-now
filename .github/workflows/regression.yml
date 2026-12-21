@@ -7,6 +7,10 @@ on:
         description: Run only the visual comparisons
         type: boolean
         default: false
+      capture_visual:
+        description: Capture candidate screenshots for review instead of comparing them
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * *"
   workflow_call:
@@ -16,7 +20,7 @@ permissions:
 
 jobs:
   visual:
-    name: Visual regression (macOS)
+    name: ${{ inputs.capture_visual && 'Capture candidate screenshots' || 'Visual regression (macOS)' }}
     if: github.event_name != 'push'
     runs-on: xcode-27
     timeout-minutes: 15
@@ -30,9 +34,24 @@ jobs:
         run: npm install --global "$(node -p "require('./package.json').packageManager")"
       - run: npm ci
       - run: npm run test:e2e:web:install
-      - run: npm run test:e2e:visual -- --retries=0
+      - name: Compare reviewed screenshots
+        if: ${{ !inputs.capture_visual }}
+        run: npm run test:e2e:visual -- --retries=0
         env:
           BWN_VISUAL_PROFILE: xcode-27
+      - name: Capture screenshots for manual review
+        if: inputs.capture_visual
+        run: npm run test:e2e:visual:update -- --retries=0
+        env:
+          BWN_VISUAL_PROFILE: xcode-27
+      - name: Upload candidate screenshots
+        if: inputs.capture_visual
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: visual-candidates
+          path: tests/e2e/visual.spec.ts-snapshots/
+          retention-days: 7
+          if-no-files-found: error
       - name: Upload visual differences and traces
         if: failure()
         uses: actions/upload-artifact@v7.0.2
