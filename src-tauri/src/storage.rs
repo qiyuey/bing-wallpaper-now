@@ -186,6 +186,10 @@ pub(crate) fn identical_images(old: &Path, new: &Path) -> std::io::Result<bool> 
 /// 检查 JPEG 结束标识和图像尺寸，避免把空文件、占位数据或截断的下载当成可用替代。
 pub(crate) fn valid_replacement(path: &Path) -> Result<bool> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
     let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::End(-2))?;
     let mut end = [0; 2];

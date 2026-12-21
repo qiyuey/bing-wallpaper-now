@@ -103,6 +103,18 @@ pub(crate) async fn update_settings(
 
     let old_language = settings.language.clone();
     let old_mkt = settings.mkt.clone();
+    let source_changed =
+        settings.save_directory != new_settings.save_directory || new_settings.mkt != old_mkt;
+    let _library = if source_changed {
+        Some(
+            state
+                .library_lock
+                .try_lock()
+                .map_err(|_| "REPAIR_IN_PROGRESS")?,
+        )
+    } else {
+        None
+    };
 
     let autostart_manager = app.autolaunch();
     let current_autostart_enabled = autostart_manager.is_enabled().unwrap_or_else(|e| {
@@ -140,8 +152,6 @@ pub(crate) async fn update_settings(
     settings_store::save_settings(&app, &new_settings)
         .map_err(|e| format!("保存设置到 store 失败: {}", e))?;
     // 在同一把设置锁内发布市场和目录，避免旧的网络响应在切换过程中回写。
-    let source_changed =
-        settings.save_directory != new_settings.save_directory || new_settings.mkt != old_mkt;
     if source_changed {
         *state.last_update_time.lock().await = None;
     }

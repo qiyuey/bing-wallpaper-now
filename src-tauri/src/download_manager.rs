@@ -96,7 +96,8 @@ pub(crate) async fn download_wallpaper_if_needed(
     }
 }
 
-fn download_lock(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+/// 图片下载与手动修复共用同一目标路径锁。
+pub(crate) fn download_lock(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Weak};
     use tokio::sync::Mutex;
@@ -203,6 +204,16 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
         return Ok(());
     }
 
+    let temp = fetch_validated(url, save_path).await?;
+    let target = save_path.to_owned();
+    tokio::task::spawn_blocking(move || temp.persist_noclobber(target))
+        .await?
+        .context("Failed to save wallpaper")?;
+    Ok(())
+}
+
+/// 下载到同目录的独占临时文件，验证后由调用方决定是否提交。
+pub(crate) async fn fetch_validated(url: &str, save_path: &Path) -> Result<tempfile::TempPath> {
     // 使用全局客户端发起请求，提供更详细的错误信息
     let mut response = HTTP_CLIENT.get(url).send().await.map_err(|e| {
         // 提供更详细的错误信息，帮助诊断问题
@@ -217,7 +228,7 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
         } else {
             format!("Network error: {}", e)
         };
-        anyhow::anyhow!(error_msg)
+        anyhow::Error::new(e).context(error_msg)
     })?;
 
     if !response.status().is_success() {
@@ -254,17 +265,12 @@ async fn download_image_internal(url: &str, save_path: &Path) -> Result<()> {
     }
     drop(file);
 
-    // 只有通过图片校验后才能提交，保留下载期间其他进程写入的目标文件。
-    let target = save_path.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<tempfile::TempPath> {
         anyhow::ensure!(
             crate::storage::valid_replacement(&temp_path).context("无效的图片文件")?,
             "无效的图片文件"
         );
-        temp_path
-            .persist_noclobber(target)
-            .context("Failed to save wallpaper")?;
-        Ok(())
+        Ok(temp_path)
     })
     .await?
 }

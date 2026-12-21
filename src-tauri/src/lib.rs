@@ -8,6 +8,8 @@ mod models;
 #[cfg(all(debug_assertions, feature = "native-e2e"))]
 mod native_e2e;
 mod notification;
+mod repair;
+mod repair_scan;
 mod runtime_state;
 mod settings_store;
 mod storage;
@@ -44,6 +46,8 @@ struct AppState {
     settings_rx: watch::Receiver<AppSettings>,
     auto_update_handle: Arc<Mutex<tauri::async_runtime::JoinHandle<()>>>,
     update_lock: Mutex<()>,
+    pending_repairs: update_cycle::PendingRepairs,
+    library_lock: Mutex<()>,
     tray_icon: Arc<Mutex<Option<TrayIcon>>>,
     frontend_ready: Arc<AtomicBool>,
     frontend_reload_attempted: Arc<AtomicBool>,
@@ -97,6 +101,8 @@ pub fn run() {
         settings_rx: rx,
         auto_update_handle: Arc::new(Mutex::new(tauri::async_runtime::spawn(async {}))),
         update_lock: Mutex::new(()),
+        pending_repairs: Default::default(),
+        library_lock: Mutex::new(()),
         tray_icon: Arc::new(Mutex::new(None)),
         frontend_ready: Arc::new(AtomicBool::new(false)),
         frontend_reload_attempted: Arc::new(AtomicBool::new(false)),
@@ -182,6 +188,7 @@ pub fn run() {
             commands::mkt::get_market_status,
             commands::mkt::get_supported_mkts,
             notification::show_system_notification,
+            repair::repair_wallpapers,
             transfer::import_wallpapers,
             transfer::export_wallpapers,
         ])

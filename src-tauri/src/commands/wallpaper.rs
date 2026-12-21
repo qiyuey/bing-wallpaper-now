@@ -167,6 +167,7 @@ async fn current_legacy_image(
 /// 获取已下载的壁纸列表
 #[tauri::command]
 pub(crate) async fn get_local_wallpapers(
+    enqueue_missing: Option<bool>,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<Vec<WallpaperItem>, String> {
@@ -233,7 +234,7 @@ pub(crate) async fn get_local_wallpapers(
         }
         if !path.exists() {
             warn!(target: "commands", "壁纸文件不存在，将触发重新下载: {}", path.display());
-            missing_wallpapers.push((wallpaper.clone(), file_name.clone()));
+            missing_wallpapers.push(file_name.clone());
         }
         items.push(WallpaperItem {
             legacy_file_name: legacy
@@ -245,7 +246,8 @@ pub(crate) async fn get_local_wallpapers(
         });
     }
 
-    if !missing_wallpapers.is_empty() {
+    // 手动修复结束时只重新读取索引。不能对已失败的图片立刻发起另一轮重试。
+    if enqueue_missing.unwrap_or(true) && !missing_wallpapers.is_empty() {
         warn!(
             target: "commands",
             "发现 {} 个缺失的壁纸文件，将触发重新下载",
@@ -257,6 +259,7 @@ pub(crate) async fn get_local_wallpapers(
             update_cycle::redownload_missing_wallpapers(
                 missing_wallpapers,
                 wallpaper_dir_clone,
+                actual_read_mkt,
                 app_clone,
             )
             .await;

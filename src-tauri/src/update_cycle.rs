@@ -5,19 +5,75 @@ use crate::{
 };
 use chrono::Local;
 use log::{error, info, warn};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-/// 重新下载缺失的壁纸文件
+/// 列表刷新可能在上一批补图期间再次发生。按完整目标路径登记排队和下载中的图片。
+#[derive(Default)]
+pub(crate) struct PendingRepairs(Mutex<HashSet<PathBuf>>);
+
+struct Repair<'a> {
+    target: PathBuf,
+    pending: &'a PendingRepairs,
+}
+
+impl PendingRepairs {
+    fn reserve(&self, target: PathBuf) -> Option<Repair<'_>> {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.insert(target.clone()) {
+            return None;
+        }
+        Some(Repair {
+            target,
+            pending: self,
+        })
+    }
+}
+
+impl Drop for Repair<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.target);
+    }
+}
+
+/// 每完成一张就核对该日期的旧名。后续请求慢、失败或应用退出均不应拖住已完成的图片。
 pub(crate) async fn redownload_missing_wallpapers(
-    missing_wallpapers: Vec<(LocalWallpaper, String)>,
+    missing_wallpapers: Vec<String>,
     wallpaper_dir: PathBuf,
+    market: String,
     app: tauri::AppHandle,
 ) {
-    info!(target: "commands", "开始重新下载 {} 张缺失的壁纸", missing_wallpapers.len());
+    let state = app.state::<AppState>();
+    let pending: Vec<_> = missing_wallpapers
+        .into_iter()
+        .filter_map(|name| {
+            let repair = state.pending_repairs.reserve(wallpaper_dir.join(&name))?;
+            Some((name, repair))
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    info!(target: "commands", "开始重新下载 {} 张缺失的壁纸", pending.len());
 
-    for (wallpaper, file_name) in missing_wallpapers {
+    for (file_name, repair) in pending {
+        let same_directory = *state.wallpaper_directory.lock().await == wallpaper_dir;
+        if !same_directory || get_effective_mkt(&state).await != market {
+            break;
+        }
+        // 其他请求可能已把这张图合并到另一市场，不能按排队时的旧名再创建一份。
+        let Ok((wallpaper, false)) =
+            storage::wallpaper_for_file(&wallpaper_dir, &repair.target, &market).await
+        else {
+            continue;
+        };
         // 如果 urlbase 为空，无法重新下载
         if wallpaper.urlbase.is_empty() {
             warn!(target: "commands", "壁纸缺少 urlbase 信息，无法重新下载: {}", wallpaper.end_date);
@@ -28,13 +84,16 @@ pub(crate) async fn redownload_missing_wallpapers(
         // 构建完整的图片 URL
         let image_url = bing_api::get_wallpaper_url(&wallpaper.urlbase, "UHD");
 
-        let save_path = wallpaper_dir.join(&file_name);
-
-        match download_manager::download_image(&image_url, &save_path).await {
+        match download_manager::download_image(&image_url, &repair.target).await {
             Ok(()) => {
-                info!(target: "commands", "成功重新下载壁纸: {}", save_path.display());
-                // 发送事件通知前端
-                let _ = app.emit("image-downloaded", &file_name);
+                info!(target: "commands", "成功重新下载壁纸: {}", repair.target.display());
+                if crate::image_migration::finish(&app, &wallpaper_dir, Some(&wallpaper.end_date))
+                    .await
+                {
+                    let _ = app.emit("wallpaper-updated", ());
+                } else {
+                    let _ = app.emit("image-downloaded", &file_name);
+                }
             }
             Err(e) => {
                 let _ = app.emit("image-download-failed", &file_name);
@@ -42,7 +101,6 @@ pub(crate) async fn redownload_missing_wallpapers(
             }
         }
     }
-    crate::image_migration::after_download(&app, &wallpaper_dir, None).await;
 }
 
 /// 单次更新循环：下载、保存、清理、可选应用最新壁纸（含重试与共享客户端）
@@ -483,6 +541,18 @@ pub(crate) async fn send_test_wallpaper_notification(app: tauri::AppHandle) -> R
 mod tests {
     use super::*;
     use crate::models::BingImageEntry;
+
+    #[test]
+    fn repeated_refreshes_reserve_each_repair_once_and_release_cancelled_work() {
+        let queue = PendingRepairs::default();
+        let first = PathBuf::from("a/20250214_zh-CN.jpg");
+        let second = PathBuf::from("b/20250214_zh-CN.jpg");
+        let task = queue.reserve(first.clone()).unwrap();
+        assert!(queue.reserve(first.clone()).is_none());
+        assert!(queue.reserve(second).is_some());
+        drop(task);
+        assert!(queue.reserve(first).is_some());
+    }
 
     #[test]
     fn empty_invalid_or_wrong_market_responses_cannot_mark_an_update_successful() {

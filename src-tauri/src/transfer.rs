@@ -94,6 +94,10 @@ pub(crate) async fn import_wallpapers(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<TransferResult, String> {
+    let _library = state
+        .library_lock
+        .try_lock()
+        .map_err(|_| "REPAIR_IN_PROGRESS")?;
     let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
     let result = import_from(Path::new(&source_dir), &wallpaper_dir).await?;
     info!(target: "import", "导入完成: {result:?}");
@@ -123,6 +127,10 @@ pub(crate) async fn export_wallpapers(
     target_dir: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<TransferResult, String> {
+    let _library = state
+        .library_lock
+        .try_lock()
+        .map_err(|_| "REPAIR_IN_PROGRESS")?;
     let wallpaper_dir = state.wallpaper_directory.lock().await.clone();
     let result = export_to(&wallpaper_dir, Path::new(&target_dir)).await?;
     info!(target: "export", "导出完成: {result:?}");

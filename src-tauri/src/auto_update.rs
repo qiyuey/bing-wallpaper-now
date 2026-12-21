@@ -95,6 +95,14 @@ pub(crate) fn start_auto_update_task(app: AppHandle) {
         h.abort();
         let app_clone = app.clone();
         let new_handle = tauri::async_runtime::spawn(async move {
+            // 上次可能在写入新文件之后退出。即使前端尚未就绪或今日更新命中缓存，也要恢复清理。
+            let dir = app_clone
+                .state::<AppState>()
+                .wallpaper_directory
+                .lock()
+                .await
+                .clone();
+            crate::image_migration::after_download(&app_clone, &dir, None).await;
             // 启动时立即同步，空索引不会命中缓存。
             update_cycle::run_update_cycle(&app_clone).await;
 

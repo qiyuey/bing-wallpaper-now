@@ -219,7 +219,7 @@ pub(crate) async fn after_download(app: &AppHandle, directory: &Path, date: Opti
 /// Coordinate file cleanup with manual and automatic desktop changes.
 pub(crate) async fn finish(app: &AppHandle, directory: &Path, date: Option<&str>) -> bool {
     match reconcile(app, directory, date).await {
-        Ok(changed) => changed,
+        Ok((changed, _)) => changed,
         Err(e) => {
             log::warn!(target:"migration","未能完成旧图片整理，保留待处理文件: {e:#}");
             false
@@ -227,9 +227,14 @@ pub(crate) async fn finish(app: &AppHandle, directory: &Path, date: Option<&str>
     }
 }
 
-async fn reconcile(app: &AppHandle, directory: &Path, date: Option<&str>) -> Result<bool> {
+/// 返回是否需要刷新共享路径以及实际清理的文件数，供手动修复汇总。
+pub(crate) async fn reconcile(
+    app: &AppHandle,
+    directory: &Path,
+    date: Option<&str>,
+) -> Result<(bool, usize)> {
     if !directory.is_dir() {
-        return Ok(false);
+        return Ok((false, 0));
     }
     let state = app.state::<AppState>();
     let directory = directory.canonicalize()?;
@@ -239,14 +244,21 @@ async fn reconcile(app: &AppHandle, directory: &Path, date: Option<&str>) -> Res
     let shared = !replacements.is_empty();
     replacements.extend(storage::legacy_image_replacements(directory, date).await?);
     if replacements.is_empty() {
-        return Ok(false);
+        return Ok((false, 0));
     }
     let _apply = state.wallpaper_apply_lock.lock().await;
     if state.wallpaper_directory.lock().await.canonicalize()? != directory {
-        return Ok(false);
+        return Ok((false, 0));
     }
     let protected =
-        wallpaper_manager::migrate_wallpaper_paths(app, directory, &replacements).await?;
+        match wallpaper_manager::migrate_wallpaper_paths(app, directory, &replacements).await {
+            Ok(paths) => paths,
+            Err(error) => {
+                // 桌面路径无法核实时仅延后清理，不能阻止其他图片被修复。
+                log::warn!(target: "migration", "未确认桌面路径，保留原图: {error:#}");
+                return Ok((false, 0));
+            }
+        };
     let removed = storage::cleanup_legacy_images(&replacements, &protected).await?;
     if removed > 0 {
         log::info!(target:"migration","整理完成，已移除 {removed} 个重复的图片路径");
@@ -259,7 +271,7 @@ async fn reconcile(app: &AppHandle, directory: &Path, date: Option<&str>) -> Res
             let _ = app.emit("current-wallpaper-changed", new.to_string_lossy());
         }
     }
-    Ok(shared && removed > 0)
+    Ok((shared && removed > 0, removed))
 }
 
 #[cfg(test)]
