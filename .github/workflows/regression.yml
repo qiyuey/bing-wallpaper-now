@@ -1,0 +1,105 @@
+name: Desktop regression
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  visual:
+    name: Visual regression (macOS)
+    if: github.event_name != 'push'
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+      - name: Install project npm version
+        run: npm install --global "$(node -p "require('./package.json').packageManager")"
+      - run: npm ci
+      - run: npm run test:e2e:web:install
+      - run: npm run test:e2e:visual -- --retries=0
+      - name: Upload visual differences and traces
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: visual-regression
+          path: |
+            playwright-report/
+            test-results/e2e/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  live-bing:
+    name: Live Bing archive and image
+    if: github.event_name != 'push'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      BING_TEST: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri
+          shared-key: rust-deps-src-tauri
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored
+
+  native:
+    name: Native startup and migration (${{ matrix.runner }})
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+      - name: Install project npm version
+        shell: bash
+        run: npm install --global "$(node -p "require('./package.json').packageManager")"
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri -> target/native-e2e
+          shared-key: native-e2e-${{ runner.os }}-${{ runner.arch }}
+      - name: Run offline Rust tests including historical index upgrades
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target-dir src-tauri/target/native-e2e
+      - name: Ensure WebView2 is installed on the runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $paths = @("HKLM:\SOFTWARE\WOW6432Node\$key", "HKCU:\Software\$key")
+          $versions = Get-ItemProperty -Path $paths -Name pv -ErrorAction SilentlyContinue
+          if ($versions | Where-Object { $_.pv -and [version]$_.pv -gt [version]'0.0.0.0' }) { exit 0 }
+          $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+          $signature = Get-AuthenticodeSignature $setup
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+            throw 'Invalid WebView2 bootstrapper signature'
+          }
+          $install = Start-Process $setup -ArgumentList '/silent','/install' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "WebView2 setup failed ($($install.ExitCode))" }
+      - name: Test migration, restart and first download in an isolated profile
+        run: npm run test:e2e:native

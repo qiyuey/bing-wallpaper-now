@@ -1,6 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const port = Number(process.env.E2E_PORT ?? 1420);
+const port = Number(process.env.E2E_PORT ?? 15490);
 const host = process.env.E2E_HOST ?? "127.0.0.1";
 const baseURL = `http://${host}:${port}`;
 
@@ -12,6 +12,8 @@ export default defineConfig({
     timeout: 10_000,
   },
   fullyParallel: true,
+  workers: process.env.CI ? 2 : 4,
+  updateSnapshots: "none",
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
   reporter: [
@@ -29,12 +31,21 @@ export default defineConfig({
     command: `npm exec -- vite --host ${host} --port ${port} --strictPort --clearScreen false`,
     url: baseURL,
     timeout: 120_000,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
   },
   projects: [
     {
       name: "chromium",
+      testIgnore: "**/visual*.spec.ts",
       use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "visual",
+      testMatch: "**/visual*.spec.ts",
+      use: { ...devices["Desktop Chrome"], timezoneId: "UTC" },
+      expect: {
+        toHaveScreenshot: { animations: "disabled", maxDiffPixels: 50 },
+      },
     },
   ],
 });

@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -47,18 +47,34 @@ jobs:
       - name: Oxfmt format check
         run: npm run format:check
 
-      - name: Install Chromium for component tests
+      - name: Install Chromium for component and E2E tests
         run: npm exec -- playwright install --with-deps chromium
 
       - name: Frontend tests
         run: npm run test:frontend
+
+      - name: Web E2E tests
+        run: npm run test:e2e:web
+
+      - name: Upload Playwright report and traces
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: web-e2e
+          path: |
+            playwright-report/
+            test-results/e2e/
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Markdown lint
         run: npm run lint:md
 
   rust:
     name: Rust (fmt, clippy, test)
-    runs-on: macos-latest
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -84,3 +100,21 @@ jobs:
 
       - name: Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+  windows:
+    name: Rust check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri
+          shared-key: windows-check-${{ runner.arch }}
+      - name: Check Windows APIs and tests
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --all-features --locked

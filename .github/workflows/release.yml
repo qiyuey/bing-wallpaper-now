@@ -14,6 +14,7 @@ concurrency:
 
 env:
   NODE_VERSION: "26"
+  GH_API_VERSION: "2026-03-10"
   RUST_BACKTRACE: short
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -56,9 +57,14 @@ jobs:
           echo "$CHANGELOG" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
+  preflight:
+    uses: ./.github/workflows/regression.yml
+    permissions:
+      contents: read
+
   release:
     name: Create or Update Release
-    needs: changelog
+    needs: [changelog, frontend, preflight]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -87,7 +93,7 @@ jobs:
           sed -n '1,60p' release_body.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.1.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -105,7 +111,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          STALE_ASSETS=$(gh api "repos/${REPO}/releases/tags/${TAG}" \
+          STALE_ASSETS=$(gh api -H "X-GitHub-Api-Version: ${GH_API_VERSION}" "repos/${REPO}/releases/tags/${TAG}" \
             --jq '[.assets[] | select(.name == "latest.json" or (.name | endswith(".sig"))) | "\(.id)\t\(.name)"] | .[]' 2>/dev/null || true)
 
           if [ -z "$STALE_ASSETS" ]; then
@@ -116,7 +122,7 @@ jobs:
           echo "Removing stale updater artifacts from previous build:"
           while IFS=$'\t' read -r asset_id asset_name; do
             echo "  Deleting: $asset_name (id=$asset_id)"
-            gh api -X DELETE "repos/${REPO}/releases/assets/${asset_id}" 2>/dev/null || true
+            gh api -H "X-GitHub-Api-Version: ${GH_API_VERSION}" -X DELETE "repos/${REPO}/releases/assets/${asset_id}" 2>/dev/null || true
           done <<< "$STALE_ASSETS"
           echo "✅ Stale artifacts cleaned up"
 
@@ -132,7 +138,7 @@ jobs:
           fetch-depth: 1
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -143,6 +149,23 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Install Chromium
+        run: npm exec -- playwright install --with-deps chromium
+
+      - name: Web E2E tests
+        run: npm run test:e2e:web
+
+      - name: Upload Playwright report and traces
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: web-e2e
+          path: |
+            playwright-report/
+            test-results/e2e/
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Build frontend
         run: npm run build
@@ -158,7 +181,9 @@ jobs:
     name: Bundle (macOS)
     needs: [frontend, release]
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-latest
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 30
     steps:
       - name: Checkout (shallow)
@@ -173,7 +198,7 @@ jobs:
           path: dist
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -247,7 +272,7 @@ jobs:
           mv src-tauri/tauri.conf.json.tmp src-tauri/tauri.conf.json
 
       - name: Build Tauri app
-        uses: tauri-apps/tauri-action@action-v1.0.0
+        uses: tauri-apps/tauri-action@action-v1.0.1
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -267,12 +292,8 @@ jobs:
             [ -f "$f.sig" ] && mv "$f.sig" "$MACOS_DIR/${new_name}.sig"
           done
 
-      - name: Verify macOS code signing
-        shell: bash
-        run: |
-          APP_PATH=$(find src-tauri/target/release/bundle -name "*.app" -type d | head -n 1)
-          [ -z "$APP_PATH" ] && { echo "❌ No .app bundle found"; exit 1; }
-          codesign -dv --verbose=2 "$APP_PATH" 2>&1 | grep "Authority=" || { echo "❌ Unsigned"; exit 1; }
+      - name: Verify macOS packages and code signing
+        run: bash scripts/verify-macos-bundle.sh
 
       - name: Upload bundle to Release
         shell: bash
@@ -309,7 +330,7 @@ jobs:
           path: dist
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -337,13 +358,17 @@ jobs:
           mv src-tauri/tauri.conf.json.tmp src-tauri/tauri.conf.json
 
       - name: Build Tauri app
-        uses: tauri-apps/tauri-action@action-v1.0.0
+        uses: tauri-apps/tauri-action@action-v1.0.1
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: src-tauri
           tauriScript: npm run tauri --
+
+      - name: Verify Windows installer
+        shell: pwsh
+        run: ./scripts/verify-windows-bundle.ps1
 
       - name: Upload bundle to Release
         shell: bash
@@ -379,7 +404,7 @@ jobs:
           path: dist
 
       - name: Setup Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -407,13 +432,17 @@ jobs:
           mv src-tauri/tauri.conf.json.tmp src-tauri/tauri.conf.json
 
       - name: Build Tauri app
-        uses: tauri-apps/tauri-action@action-v1.0.0
+        uses: tauri-apps/tauri-action@action-v1.0.1
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: src-tauri
           tauriScript: npm run tauri --
+
+      - name: Verify Windows installer
+        shell: pwsh
+        run: ./scripts/verify-windows-bundle.ps1
 
       - name: Upload bundle to Release
         shell: bash
@@ -447,10 +476,9 @@ jobs:
           set -euo pipefail
 
           RELEASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-          PUB_DATE=$(gh api "repos/${REPO}/releases/tags/${TAG}" --jq '.published_at // .created_at')
-
-          # Fetch release notes body
-          NOTES=$(gh api "repos/${REPO}/releases/tags/${TAG}" --jq '.body // ""')
+          RELEASE=$(gh api -H "X-GitHub-Api-Version: ${GH_API_VERSION}" "repos/${REPO}/releases/tags/${TAG}")
+          PUB_DATE=$(jq -r '.published_at // .created_at' <<< "$RELEASE")
+          NOTES=$(jq -r '.body // ""' <<< "$RELEASE")
 
           declare -A PLATFORM_URL
           declare -A PLATFORM_SIG
@@ -483,7 +511,7 @@ jobs:
                 fi
                 ;;
             esac
-          done < <(gh api "repos/${REPO}/releases/tags/${TAG}" --jq '.assets[].name')
+          done < <(jq -r '.assets[].name' <<< "$RELEASE")
 
           # Build platforms JSON
           PLATFORMS="{"

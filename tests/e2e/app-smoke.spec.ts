@@ -100,4 +100,105 @@ test.describe("Bing Wallpaper Now web shell", () => {
       false,
     );
   });
+
+  test("confirms notification previews without moving other settings", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 520, height: 580 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings" }).click();
+    const dialog = page.getByRole("dialog");
+    const preview = dialog.getByRole("button", {
+      name: "Preview",
+      exact: true,
+    });
+    const appearance = dialog.getByRole("heading", { name: "Appearance" });
+    const layout = () =>
+      appearance.evaluate((el) => (el as HTMLElement).offsetTop);
+    const before = await layout();
+    const width = await preview.evaluate(
+      (el) => (el as HTMLElement).offsetWidth,
+    );
+    await preview.click();
+    const sent = dialog.getByRole("button", { name: "Sent", exact: true });
+    await expect(sent).toBeVisible();
+    await expect(sent.locator("svg")).toBeVisible();
+    expect(await sent.evaluate((el) => (el as HTMLElement).offsetWidth)).toBe(
+      width,
+    );
+    expect(await layout()).toBe(before);
+    await expect(preview).toBeEnabled();
+    expect(await layout()).toBe(before);
+    const calls = await getTauriCalls(page);
+    expect(
+      calls.filter((call) => call.cmd === "send_test_wallpaper_notification"),
+    ).toHaveLength(1);
+    expect(calls.some((call) => call.cmd === "update_settings")).toBe(false);
+  });
+
+  test("previews locally and applies from the selected directory without restarting", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 520, height: 580 });
+    await page.goto("/");
+    const preview = page.getByRole("button", {
+      name: /Preview wallpaper .*Alpine/,
+    });
+    await preview.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("img")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeFocused();
+    await page.getByRole("button", { name: "Settings" }).click();
+    await dialog.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(dialog.getByText("/tmp/selected-wallpapers")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page
+      .getByRole("button", { name: "Set Wallpaper", exact: true })
+      .first()
+      .click();
+    await expect(page.getByText("Current wallpaper")).toBeVisible();
+    const calls = await getTauriCalls(page);
+    expect(
+      calls.filter((call) => call.cmd === "set_desktop_wallpaper"),
+    ).toEqual([
+      {
+        cmd: "set_desktop_wallpaper",
+        args: {
+          filePath:
+            "/tmp/selected-wallpapers/20260708_zh-CN_1234567890abcdef.jpg",
+        },
+      },
+    ]);
+    expect(calls.some((call) => call.cmd === "plugin:opener|open_url")).toBe(
+      false,
+    );
+  });
+
+  test("switches same-day images with the market without starting another network sync", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings" }).click();
+    await page
+      .getByRole("combobox", { name: "Wallpaper Market" })
+      .selectOption("ja-JP");
+    await expect(
+      page.getByRole("combobox", { name: "Wallpaper Market" }),
+    ).toHaveValue("ja-JP");
+    await page.keyboard.press("Escape");
+    await page
+      .getByRole("button", { name: "Set Wallpaper", exact: true })
+      .first()
+      .click();
+    await expect(page.getByText("Current wallpaper")).toBeVisible();
+    const calls = await getTauriCalls(page);
+    expect(
+      calls.find((call) => call.cmd === "set_desktop_wallpaper")?.args,
+    ).toEqual({
+      filePath:
+        "/tmp/bing-wallpaper-now-e2e/20260708_ja-JP_1234567890abcdef.jpg",
+    });
+    expect(calls.find((call) => call.cmd === "force_update")).toBeUndefined();
+  });
 });

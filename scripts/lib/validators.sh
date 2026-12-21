@@ -338,7 +338,7 @@ validate_frontend_tests() {
         print_info "Running frontend tests..."
     fi
 
-    if $pkg_manager run test:frontend; then
+    if $pkg_manager run test:frontend && $pkg_manager run test:e2e:web; then
         if type print_success &>/dev/null; then
             print_success "Frontend tests passed"
         fi

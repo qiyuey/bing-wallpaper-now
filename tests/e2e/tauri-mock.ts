@@ -1,17 +1,33 @@
 import type { Page } from "@playwright/test";
+import type { AppSettings, MarketStatus } from "../../src/types";
+import type { TransferResult } from "../../src/utils/transferHelpers";
 
 export interface TauriCall {
   cmd: string;
   args: unknown;
 }
 
-export async function installTauriMock(page: Page) {
-  await page.addInitScript(() => {
-    type TauriCall = {
-      cmd: string;
-      args: unknown;
-    };
+interface TauriMockOptions {
+  language?: "zh-CN" | "en-US";
+  emptyLibrary?: boolean;
+  missingImages?: string[];
+  exportFailures?: number;
+  updateVersion?: string;
+  failOnce?: Record<string, string>;
+  hold?: string;
+}
 
+interface TauriControls {
+  calls: TauriCall[];
+  emit: (event: string, payload?: string | MarketStatus) => void;
+  finish: () => void;
+}
+
+export async function installTauriMock(
+  page: Page,
+  options: TauriMockOptions = {},
+) {
+  await page.addInitScript((options) => {
     type TauriEvent = {
       id: number;
       event: string;
@@ -20,8 +36,7 @@ export async function installTauriMock(page: Page) {
 
     type Callback = (payload: unknown) => void;
 
-    interface E2EState {
-      calls: TauriCall[];
+    interface E2EState extends TauriControls {
       events: TauriEvent[];
       notifications: Array<{ title: string; body?: string }>;
     }
@@ -42,18 +57,34 @@ export async function installTauriMock(page: Page) {
       calls: [],
       events: [],
       notifications: [],
+      emit,
+      finish() {
+        if (!resume) throw new Error("No pending Tauri command");
+        resume();
+        resume = undefined;
+      },
     };
 
     let nextCallbackId = 1;
     let nextEventId = 1;
-    let settings = {
+    let nextResourceId = 1;
+    let resume: (() => void) | undefined;
+    let empty = options.emptyLibrary ?? false;
+    let currentPath: string | null = null;
+    let actualMarket: string | undefined;
+    const missingImages = new Set(options.missingImages);
+    // This mock store survives a webview reload but is isolated to this test.
+    const settingsKey = "bwn.e2e.settings";
+    let settings: AppSettings = {
       auto_update: true,
+      new_wallpaper_notification: false,
       save_directory: null,
       launch_at_startup: false,
       theme: "system",
-      language: "en-US",
-      resolved_language: "en-US",
+      language: options.language ?? "en-US",
+      resolved_language: options.language ?? "en-US",
       mkt: "zh-CN",
+      ...JSON.parse(sessionStorage.getItem(settingsKey) ?? "{}"),
     };
     const callbacks = new Map<number, { callback: Callback; once: boolean }>();
     const eventCallbacks = new Map<
@@ -79,7 +110,8 @@ export async function installTauriMock(page: Page) {
         <text x="64" y="108" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#ffffff">${label}</text>
       </svg>`;
 
-      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      // Keep any ?retry= suffix out of the inline SVG payload.
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}#`;
     }
 
     function resolveLanguage(language: string) {
@@ -100,8 +132,41 @@ export async function installTauriMock(page: Page) {
       }
     }
 
-    function invoke(cmd: string, args?: unknown): Promise<unknown> {
+    function emit(event: string, payload?: unknown) {
+      if (event === "image-downloaded" && typeof payload === "string")
+        missingImages.delete(payload);
+      if (event === "current-wallpaper-changed" && typeof payload === "string")
+        currentPath = payload;
+      if (event === "mkt-status-changed")
+        actualMarket = (payload as MarketStatus).effective_mkt;
+      e2eState.events.push({ id: nextEventId++, event, payload });
+      for (const [id, listener] of eventCallbacks) {
+        if (listener.event === event) {
+          runStoredCallback(listener.callbackId, { id, event, payload });
+        }
+      }
+    }
+
+    async function invoke(cmd: string, args?: unknown): Promise<unknown> {
       record(cmd, args);
+
+      const error = options.failOnce?.[cmd];
+      if (error) {
+        delete options.failOnce?.[cmd];
+        throw error;
+      }
+
+      if (cmd === "plugin:updater|download") {
+        const { onEvent } = args as { onEvent: { onmessage: Callback } };
+        onEvent.onmessage({ event: "Started", data: { contentLength: 200 } });
+        onEvent.onmessage({ event: "Progress", data: { chunkLength: 80 } });
+      }
+      if (cmd === options.hold) {
+        options.hold = undefined;
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+      }
 
       switch (cmd) {
         case "get_settings":
@@ -111,6 +176,8 @@ export async function installTauriMock(page: Page) {
             args as { newSettings?: Partial<typeof settings> }
           )?.newSettings;
           if (newSettings) {
+            if (newSettings.mkt && newSettings.mkt !== settings.mkt)
+              actualMarket = undefined;
             settings = {
               ...settings,
               ...newSettings,
@@ -118,16 +185,19 @@ export async function installTauriMock(page: Page) {
                 newSettings.language ?? settings.language,
               ),
             };
+            sessionStorage.setItem(settingsKey, JSON.stringify(settings));
           }
           return Promise.resolve(null);
         }
         case "get_local_wallpapers":
+          if (empty) return [];
           return Promise.resolve([
             {
               t: "E2E Alpine Lake",
               c: "Alpine lake in the Dolomites (Italy)",
               l: "https://www.bing.com/search?q=e2e-alpine-lake",
               d: "20260708",
+              file_name: `20260708_${actualMarket ?? settings.mkt}_1234567890abcdef.jpg`,
               u: "/th?id=OHR.E2EAlpine",
             },
             {
@@ -139,19 +209,23 @@ export async function installTauriMock(page: Page) {
             },
           ]);
         case "get_wallpaper_directory":
+          return Promise.resolve(
+            settings.save_directory ?? "/tmp/bing-wallpaper-now-e2e",
+          );
         case "get_default_wallpaper_directory":
           return Promise.resolve("/tmp/bing-wallpaper-now-e2e");
         case "get_current_wallpaper_path":
-          return Promise.resolve(null);
+          return currentPath;
         case "get_last_update_time":
-          return Promise.resolve("2026-07-08 15:00:00");
+          return empty ? null : "2026-07-08 15:00:00";
         case "get_update_in_progress":
           return Promise.resolve(false);
         case "get_market_status":
           return Promise.resolve({
             requested_mkt: settings.mkt,
-            effective_mkt: settings.mkt,
-            is_mismatch: false,
+            effective_mkt: actualMarket ?? settings.mkt,
+            is_mismatch:
+              actualMarket !== undefined && actualMarket !== settings.mkt,
           });
         case "get_supported_mkts":
           return Promise.resolve([
@@ -169,9 +243,9 @@ export async function installTauriMock(page: Page) {
           ]);
         case "get_wallpaper_data_stats":
           return Promise.resolve({
-            count: 2,
-            earliest_end_date: "20260707",
-            latest_end_date: "20260708",
+            count: empty ? 0 : 2,
+            earliest_end_date: empty ? null : "20260707",
+            latest_end_date: empty ? null : "20260708",
           });
         case "get_screen_orientations":
           return Promise.resolve([
@@ -183,14 +257,45 @@ export async function installTauriMock(page: Page) {
             },
           ]);
         case "force_update":
+          empty = false;
+          return null;
         case "set_desktop_wallpaper":
-        case "ensure_wallpaper_directory_exists":
+          currentPath = (args as { filePath: string }).filePath;
+          return null;
+        case "retry_wallpaper_download": {
+          const { filePath } = args as { filePath: string };
+          const fileName = filePath.slice(filePath.lastIndexOf("/") + 1);
+          if (missingImages.has(fileName)) emit("image-downloaded", fileName);
+          return null;
+        }
+        case "import_wallpapers":
+        case "export_wallpapers": {
+          const importing = cmd === "import_wallpapers";
+          const added = importing && !empty ? 0 : 2;
+          const failed = importing ? 0 : (options.exportFailures ?? 0);
+          if (importing) {
+            empty = false;
+            emit("wallpaper-updated");
+          }
+          return {
+            metadata_new: added,
+            metadata_updated: 0,
+            metadata_skipped: 0,
+            images_copied: added - failed,
+            images_skipped: 2 - added,
+            images_failed: failed,
+            mkt_count: 1,
+          } satisfies TransferResult;
+        }
+        case "send_test_wallpaper_notification":
+        case "show_system_notification":
+        case "open_wallpaper_directory":
         case "show_main_window":
         case "mark_frontend_ready":
         case "report_frontend_error":
         case "add_ignored_update_version":
-        case "import_wallpapers":
-        case "export_wallpapers":
+        case "plugin:resources|close":
+        case "plugin:updater|install":
         case "plugin:opener|open_path":
         case "plugin:opener|open_url":
         case "plugin:dialog|message":
@@ -200,8 +305,20 @@ export async function installTauriMock(page: Page) {
         case "plugin:notification|is_permission_granted":
           return Promise.resolve(false);
         case "plugin:dialog|open":
+          return Promise.resolve("/tmp/selected-wallpapers");
         case "plugin:updater|check":
-          return Promise.resolve(null);
+          return options.updateVersion
+            ? {
+                rid: nextResourceId++,
+                currentVersion: "1.5.3",
+                version: options.updateVersion,
+              }
+            : null;
+        case "plugin:updater|download": {
+          const { onEvent } = args as { onEvent: { onmessage: Callback } };
+          onEvent.onmessage({ event: "Finished" });
+          return nextResourceId++;
+        }
         case "plugin:app|version":
           return Promise.resolve("1.5.3");
         case "plugin:event|listen": {
@@ -225,16 +342,7 @@ export async function installTauriMock(page: Page) {
         case "plugin:event|emit_to": {
           const event = (args as { event?: string })?.event ?? "unknown";
           const payload = (args as { payload?: unknown })?.payload;
-          e2eState.events.push({ id: nextEventId++, event, payload });
-          for (const listener of eventCallbacks.values()) {
-            if (listener.event === event) {
-              runStoredCallback(listener.callbackId, {
-                id: nextEventId,
-                event,
-                payload,
-              });
-            }
-          }
+          emit(event, payload);
           return Promise.resolve(null);
         }
         default:
@@ -257,6 +365,8 @@ export async function installTauriMock(page: Page) {
       },
       invoke,
       convertFileSrc(filePath) {
+        if (missingImages.has(filePath.slice(filePath.lastIndexOf("/") + 1)))
+          return "data:image/jpeg;base64,AA==";
         return makeWallpaperSvg(filePath);
       },
     };
@@ -305,17 +415,30 @@ export async function installTauriMock(page: Page) {
     } catch {
       // Browser notification availability is not relevant for these tests.
     }
-  });
+  }, options);
 }
 
 export async function getTauriCalls(page: Page): Promise<TauriCall[]> {
   return page.evaluate(() => window.__BWN_E2E__?.calls ?? []);
 }
 
+export async function emitTauriEvent(
+  page: Page,
+  event: string,
+  payload?: string | MarketStatus,
+) {
+  await page.evaluate(
+    ({ event, payload }) => window.__BWN_E2E__!.emit(event, payload),
+    { event, payload },
+  );
+}
+
+export async function finishTauriCommand(page: Page) {
+  await page.evaluate(() => window.__BWN_E2E__!.finish());
+}
+
 declare global {
   interface Window {
-    __BWN_E2E__?: {
-      calls: TauriCall[];
-    };
+    __BWN_E2E__?: TauriControls;
   }
 }
