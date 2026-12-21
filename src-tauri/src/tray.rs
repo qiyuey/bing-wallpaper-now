@@ -44,6 +44,19 @@ fn load_tray_image(icon_bytes: &[u8]) -> tauri::Result<Image<'static>> {
     Ok(Image::new_owned(icon_img.into_raw(), width, height))
 }
 
+#[cfg(target_os = "macos")]
+fn menu_bar_icon() -> tauri::Result<tray_icon::Icon> {
+    // tray-icon 0.27 按像素密度计算显示尺寸。保留高清原图，明确指定旧版的 18 pt 高度。
+    const HEIGHT_PT: f64 = 18.0;
+    let image = load_tray_image(include_bytes!("../icons/tray-icon-macos@2x.png"))?;
+    Ok(tray_icon::Icon::from_rgba_with_scale(
+        image.rgba().to_vec(),
+        image.width(),
+        image.height(),
+        f64::from(image.height()) / HEIGHT_PT,
+    )?)
+}
+
 #[cfg(target_os = "windows")]
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -350,25 +363,20 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     info!(target: "tray", "菜单创建完成，正在创建托盘图标");
 
+    let builder = TrayIconBuilder::new().menu(&menu);
     // Windows 使用与系统任务栏明暗模式匹配的高对比度双峰图标。
     #[cfg(target_os = "windows")]
-    let icon = {
+    let builder = {
         let system_uses_light_theme = initial_windows_tray_theme(app);
-        load_tray_image(windows_tray_icon_bytes(system_uses_light_theme))?
+        builder.icon(load_tray_image(windows_tray_icon_bytes(
+            system_uses_light_theme,
+        ))?)
     };
 
-    // macOS 使用黑白托盘图标（符合系统设计规范）
-    // 图标应为黑色和透明，系统会根据深色/浅色模式自动调整颜色
     #[cfg(target_os = "macos")]
-    let icon = {
-        let icon_bytes = include_bytes!("../icons/tray-icon-macos@2x.png");
-        load_tray_image(icon_bytes)?
-    };
+    let icon = menu_bar_icon()?;
 
-    let tray = TrayIconBuilder::new()
-        .menu(&menu)
-        // macOS 按透明度绘制模板图标，Windows 原样显示上面选取的主题图标。
-        .icon_templated(icon)
+    let tray = builder
         .tooltip("Bing Wallpaper Now")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -404,8 +412,14 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(handle_menu_event)
         .build(app)?;
 
+    // Tauri 的 Image 转换不携带像素密度，直接设置带缩放信息的模板图标。
+    #[cfg(target_os = "macos")]
+    tray.with_inner_tray_icon(move |inner| inner.set_icon_templated(Some(icon)))??;
+
     #[cfg(all(debug_assertions, feature = "native-e2e"))]
     if crate::native_e2e::enabled(app.config()) {
+        #[cfg(target_os = "macos")]
+        crate::native_e2e::check_menu_bar_icon(&tray)?;
         tray.set_visible(false)?;
         let settings = menu.get("settings").expect("missing tray settings item");
         app.manage(tauri::menu::MenuEvent {

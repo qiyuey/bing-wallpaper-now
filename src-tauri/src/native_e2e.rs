@@ -10,6 +10,27 @@ use std::{
 };
 use tauri::{AppHandle, Config, Listener, Manager};
 
+/// Check the actual AppKit image before hiding the isolated test tray item.
+#[cfg(target_os = "macos")]
+pub(super) fn check_menu_bar_icon(tray: &tauri::tray::TrayIcon) -> tauri::Result<()> {
+    tray.with_inner_tray_icon(|inner| {
+        let mtm = objc2::MainThreadMarker::new().expect("menu bar access requires the main thread");
+        let item = inner.ns_status_item().expect("missing menu bar item");
+        let button = item.button(mtm).expect("missing menu bar button");
+        let image = button.image().expect("missing menu bar image");
+        let size = image.size();
+        assert_eq!(
+            (size.width, size.height),
+            (18.0, 18.0),
+            "menu bar size in points"
+        );
+        assert!(
+            image.isTemplate(),
+            "menu bar image must follow system appearance"
+        );
+    })
+}
+
 /// Only populated for an isolated debug application. The host is always loopback.
 pub(super) static BING_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
