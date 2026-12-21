@@ -47,12 +47,13 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 
 - **Built with Tauri 2.0** — Rust backend + React frontend, not Electron. Low memory, fast startup
 - **2 native platform builds** — macOS (Apple Silicon), Windows (x64 / ARM64)
-- **Privacy first** — No telemetry, no tracking. Only talks to Bing API. All data stored locally
+- **Privacy first** — No telemetry, no tracking. Bing supplies wallpapers and GitHub supplies updates. App data stays local
 
-### Portrait Display Support
+### Portrait Display Support (macOS)
 
 - **Auto-detects portrait monitors** and downloads dedicated 1080×1920 wallpapers
 - Mixed landscape/portrait multi-monitor setups get the correct orientation per screen
+- Windows uses one landscape image across displays
 
 ### Deep macOS Integration
 
@@ -67,12 +68,12 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 - 🔄 In-app auto-update with progress and signature verification
 - 🎨 Light / dark / system-follow themes
 - ⚙️ Custom save directory, wallpaper market, startup options
-- 🗑️ Automatic cache cleanup to control disk usage
+- 📂 Local cache by market and image source, with import and export
 
 ## ❓ FAQ
 
 **Q: How do I set a wallpaper?**
-**A:** Click any wallpaper card to instantly set it as your desktop. On macOS, it applies to all monitors automatically.
+**A:** Click an image to preview it. Choose **Set Wallpaper** to apply it. The external link opens details on Bing.
 
 **Q: Does the app keep running after closing the window?**
 **A:** Yes, closing the window minimizes it to the system tray. Click the tray icon to reopen, right-click to quit.
@@ -81,7 +82,13 @@ xattr -rd com.apple.quarantine "/Applications/Bing Wallpaper Now.app"
 **A:** By default in a "Bing Wallpaper Now" folder under your system pictures directory. You can change this in settings.
 
 **Q: How much storage does it use?**
-**A:** Each UHD wallpaper is roughly 1–3MB. Keeping 8 uses about 8–24MB. The app auto-cleans older cache.
+**A:** Usage grows with downloads. The index tracks up to 2,000 dates. Older images are not deleted automatically.
+
+**Q: What happens to my existing images after upgrading?**
+**A:** The app upgrades v4 and v5 indexes to v6. Identical images for the same day and orientation share one file.
+Each market keeps its own metadata. The app commits the updated index, verifies matching images and
+checks the desktop uses the new path before removing redundant filenames. If a match is uncertain,
+the old image stays in place while missing market images download. Interrupted migrations resume automatically.
 
 **Q: Can I use it offline?**
 **A:** Yes, previously downloaded wallpapers can be set anytime without internet.

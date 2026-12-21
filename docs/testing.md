@@ -1,6 +1,7 @@
-# Frontend quality checks
+# Testing and release checks
 
-Use Node.js 26+ and npm 12+:
+Use Node.js 26+, npm 12+ and Rust 1.94+. Install Chromium once for both
+browser test suites.
 
 ```bash
 npm ci
@@ -8,7 +9,7 @@ npm run test:browser:install
 npm run check
 ```
 
-On Linux CI, install browser system dependencies too:
+On Linux CI, install browser system dependencies too.
 
 ```bash
 npm exec -- playwright install --with-deps chromium
@@ -38,9 +39,94 @@ npm run test:e2e:web
 ```
 
 The first two commands are focused runs without coverage enforcement. The full
-frontend run enforces coverage across both projects. Existing Playwright E2E tests
-remain separate and exercise the application through a mocked Tauri bridge;
-neither browser suite replaces native macOS/Windows regression checks.
+frontend run enforces coverage across both projects. `npm test` runs Cargo and
+Vitest. `npm run check` adds formatting, lint, TypeScript and web E2E checks.
+
+## End-to-end tests
+
+| Command | Environment | Coverage |
+| --- | --- | --- |
+| `npm run test:e2e:web` | Chromium, Vite, simulated Tauri IPC | Startup, refresh, retries, wallpaper application, notifications, settings, market changes, transfers and updates |
+| `npm run test:e2e:visual` | macOS 27 arm64, Chromium | Gallery controls, loading, empty and error states, settings, preview and update dialogs |
+| `npm run test:e2e:native` | macOS or Windows, Tauri WebView | Three launches, real IPC, tray menu handler, local HTTP, image decoding, on-disk migration and settings persistence |
+
+### Browser flows
+
+Playwright starts its own server on `127.0.0.1:15490`. Set `E2E_PORT` to change
+the port. Run `npm run test:e2e:web:headed` to observe it. Mock data lives in
+`tests/e2e/tauri-mock.ts`. Tests control the completion of pending commands and
+events to verify failures and cancellation without changing the desktop.
+
+Use `npm exec -- playwright show-report` to inspect the last run. CI uploads
+`playwright-report/` and `test-results/e2e/` for seven days on failure.
+The report includes traces, screenshots and videos for failed tests.
+
+### Reviewing visual changes
+
+Use the Chromium revision from the lockfile on macOS 27 arm64. Screenshots
+cover representative combinations of English, Chinese, light and dark themes
+at 520×580, 980×720 and 1280×800. The visual project uses UTC, reduced motion
+and a fixed displayed version. More than 50 changed pixels fail the comparison.
+
+Review expected, actual and diff images before accepting a design change.
+Normal runs never write baselines. Regenerate only the intended cases on the
+reference platform, then review the changed PNG files under
+`tests/e2e/visual.spec.ts-snapshots/` and rerun the comparison.
+
+```bash
+npm run test:e2e:visual:update -- --grep "gallery controls"
+npm run test:e2e:visual
+```
+
+### Native regression
+
+The native script builds the production frontend and a debug Tauri executable
+in `src-tauri/target/native-e2e`. It requires a graphical desktop and the
+platform WebView. On Windows use the
+[WebView2 Runtime](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution).
+A dedicated bundle identifier, test feature and temporary working directory
+isolate the store, runtime data and gallery. Release builds exclude the test
+harness. Each launch checks the actual image, opens its preview, dispatches the
+tray settings action and verifies the displayed directory.
+
+1. Migrate a v5 gallery to v6, preserve both JPEG orientations and an unrelated
+   file, and remove the old date-only names.
+2. Reopen the gallery, verify unchanged bytes and modification times with zero
+   HTTP requests, then switch directories via the application settings command.
+3. Start in the empty directory, click Refresh and fetch the archive and JPEG
+   from a loopback server. Preview a notification and confirm the original JPEG
+   survives attachment handling and the previous gallery remains unchanged.
+
+The test intercepts notification delivery before any permission request.
+On macOS it simulates the system moving the disposable attachment. It blocks
+wallpaper writes and login-item changes. Actual notification banners, desktop
+changes, Space switching, tray clicks and updater installation still require
+manual platform checks. No installed app or real gallery is needed.
+
+### Rust and live Bing tests
+
+Default Cargo tests use local fixtures. They check corrupt indexes, v4/v5
+migration, shared images, import/export round trips, concurrent downloads,
+interrupted HTTP responses, invalid images and retry cleanup. Run the two
+network tests separately in Bash when diagnosing an upstream change.
+
+```bash
+BING_TEST=1 cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored
+```
+
+## Continuous integration
+
+- Pull requests and pushes to `main` run web flows alongside frontend checks,
+  macOS Rust tests and Windows compilation checks.
+- `Desktop regression` runs visual comparisons and live Bing checks daily at
+  03:17 UTC. Manual dispatch also runs native and offline Rust tests on macOS
+  arm64, Windows x64 and Windows ARM64.
+- Release tags require web flows and the three native jobs before creating a
+  GitHub release. Live Bing and visual jobs run separately. Before each upload,
+  `scripts/verify-macos-bundle.sh` checks the signed app, DMG and updater archive.
+  `scripts/verify-windows-bundle.ps1` reads MSI version and platform metadata.
+  Both require a corresponding nonempty updater signature file. Signature
+  verification by the installed updater remains a separate operation.
 
 ## Formatting
 
@@ -52,15 +138,16 @@ Oxlint continues to handle linting, and markdownlint checks Markdown separately.
 
 The version-scoped overrides in `package.json` keep the current Markdown tooling
 on patched transitive dependencies while upstream packages still pin older
-versions:
+versions.
 
-- `markdownlint@0.42.0`: RE2JS 2.10.0 includes the lookbehind matching
-  denial-of-service fix.
-- `markdownlint-cli@^0.50.0`: minimatch 11.0.9 includes the glob-pattern amplification
-  fix. The repository's Markdown file selection and exclusions are checked by
-  `npm run lint:md`.
-- `micromark-extension-math@3.1.0`: KaTeX 0.19.1 includes the trust-restriction bypass fix.
+- `markdownlint@0.42.2` pins RE2JS 2.9.1. Use 2.11.0 to retain the lookbehind
+  matching fix.
+- `micromark-extension-math@3.1.0` requires KaTeX 0.16.x. Keep 0.19.1 for
+  the trust-restriction fix.
 
-Revisit these overrides when upgrading the parent packages. Keep the existing
-micromark and flat-cache overrides until their affected dependency paths no
-longer need them; do not replace the overrides with `--legacy-peer-deps`.
+`markdownlint-cli@0.50.1` now accepts minimatch 11.0.9 and newer patches
+directly. The repository's Markdown file selection and exclusions are checked
+by `npm run lint:md`.
+
+Revisit the remaining overrides when upgrading the parent packages. Do not
+replace them with `--legacy-peer-deps`.

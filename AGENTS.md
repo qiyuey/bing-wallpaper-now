@@ -12,7 +12,7 @@
 ## Prerequisites
 
 - **Node.js**: 26+
-- **Rust**: 1.90+ (Edition 2024; minimum declared in `src-tauri/Cargo.toml`)
+- **Rust**: 1.94+ (Edition 2024; minimum declared in `src-tauri/Cargo.toml`)
 - **npm**: 12+
 
 ## Project Overview
@@ -30,7 +30,7 @@ The app distinguishes between:
 
 - Frontend: React 19, TypeScript, Vite
 - Backend: Rust (Edition 2024), Tauri 2.0
-- Testing: Vitest (frontend), Cargo test (backend)
+- Testing: Vitest, Cargo, Playwright and native Tauri regression tests
 
 ### Common Commands
 
@@ -56,14 +56,15 @@ npm run format             # Oxfmt format code
 npm run format:check       # Oxfmt check formatting
 
 # Testing
-npm test                   # Run all tests (Rust + frontend)
+npm test                   # Run Rust and Vitest tests
 npm run test:frontend      # Vitest (jsdom + Chromium, combined coverage)
 npm run test:browser       # Browser component tests only
 npm run test:browser:install # Install Chromium for component tests
 npm run test:rust          # Cargo test (Rust tests)
 npm run test:e2e:web       # Playwright web smoke tests with Tauri IPC mock
 npm run test:e2e:web:install # Install Chromium for Playwright E2E tests
-npm run test:e2e:web       # Run local Playwright web smoke tests
+npm run test:e2e:visual    # macOS arm64 screenshot comparisons
+npm run test:e2e:native    # Isolated Tauri app, temporary gallery and loopback server
 
 # Quality checks (runs before commit)
 npm run check              # Run all quality checks
@@ -170,7 +171,8 @@ bing-wallpaper-now/
 │   ├── tauri.conf.json              # Tauri configuration
 │   └── Info.plist                   # macOS bundle config (LSUIElement etc.)
 ├── .github/workflows/               # CI/CD
-│   ├── ci.yml                       # PR/push frontend and Rust checks
+│   ├── ci.yml                       # PR/push frontend, web E2E and Rust checks
+│   ├── regression.yml               # Scheduled, manual and native release checks
 │   └── release.yml                  # Tag-triggered release builds
 ├── .agents/skills/                  # Codex project skills
 │   ├── bump-version/               # Version bump workflow
@@ -228,13 +230,16 @@ bing-wallpaper-now/
 ## Testing instructions
 
 - Run `npm run check` to run all quality checks (format, lint, types, tests) before committing
-- Run `npm test` to run all tests (Rust + frontend)
+- Run `npm test` for the Rust and Vitest suites
 - Run `npm run test:frontend` for Vitest (React/TypeScript tests)
 - Install Chromium once with `npm run test:browser:install` before frontend
   tests. Layout-sensitive tests use `*.browser.test.tsx` and real browser APIs;
   other tests use jsdom. See `docs/testing.md` for setup and coverage behavior.
 - Run `npm run test:rust` for Cargo test (Rust tests)
-- Run `npm run test:e2e:web` for local Playwright UI smoke tests after installing Chromium with `npm run test:e2e:web:install`
+- `npm run check` includes `npm run test:e2e:web` with mocked IPC.
+- Use `npm run test:e2e:native` for real WebView and migration checks in an
+  isolated test profile. See `docs/testing.md` for visual baseline review and
+  live Bing tests.
 - Fix any test or type errors until the whole suite passes
 - After moving files or changing imports, run `npm run lint` and
   `npm run typecheck` to ensure Oxlint and TypeScript rules still pass
@@ -283,8 +288,11 @@ The app supports in-app auto-update via Tauri's updater plugin:
 
 Rust functions exposed to frontend via `#[tauri::command]` macro:
 
-- `get_local_wallpapers()` - Read local wallpaper metadata list
+- `get_local_wallpapers()` - Read local wallpaper metadata with market-specific image filenames
 - `set_desktop_wallpaper(file_path: String)` - Set desktop wallpaper (with on-demand download if needed)
+- `image-downloaded` and `image-download-failed` events identify the image by its market-specific filename
+- `retry_wallpaper_download(file_path: String)` - Retry a missing download without changing the desktop
+- `open_wallpaper_directory()` - Open the configured wallpaper directory
 - `force_update()` - Trigger one update cycle immediately
 - `get_settings()` / `update_settings(new_settings)` - Read/update app settings
 - `get_wallpaper_directory()` - Get current wallpaper save directory
@@ -329,7 +337,7 @@ Verify these paths after structural refactoring or event-related changes:
    - `useUpdateCheck` hook: 60s `setTimeout` → `@tauri-apps/plugin-updater` `check()`
    - → `invoke("is_version_ignored")` → silently set or skip `UpdateDialog`
    - (**Does NOT** go through tray event path; no window show/focus)
-   - Update download/install uses plugin's `downloadAndInstall()` + `relaunch()`
+   - Update uses `download()`, checks for cancellation, then calls `install()` and `relaunch()`
 
 ### Settings & mkt mismatch behavior
 
@@ -396,11 +404,19 @@ Verify these paths after structural refactoring or event-related changes:
 **CI workflow** (`.github/workflows/ci.yml`):
 
 - Triggered on PR and push to `main`
-- Jobs: frontend checks (lint, typecheck, test), Rust checks (fmt, clippy, test)
+- Frontend checks include lint, typecheck, Vitest and Playwright web flows.
+- Rust checks cover macOS fmt, clippy, tests and Windows x64/ARM64 cargo check.
+
+**Desktop regression** (`.github/workflows/regression.yml`)
+
+- Daily visual comparisons and live Bing tests run independently of releases.
+- Manual runs and release tags cover macOS arm64 and Windows x64/ARM64
+  with offline Cargo tests and an isolated native application.
 
 **Release workflow** (`.github/workflows/release.yml`):
 
 - Triggered when version tags (`[0-9]*.*.*`) are pushed
+- Web and native tests gate release creation. Bundle checks run before uploads.
 - Builds for 3 platforms: Windows (x64, ARM64), macOS (Apple Silicon)
 - macOS builds are code-signed with Apple Developer certificate
 - Updater artifacts (`.sig` files) are generated and uploaded alongside bundles
@@ -433,7 +449,7 @@ ordinary pushes do not perform three redundant release-profile compilations.
 
 **Issue**: Rust compilation errors
 
-- **Solution**: Update Rust: `rustup update`. Ensure 1.90+ with edition 2024 support.
+- **Solution**: Update Rust: `rustup update`. Ensure 1.94+ with edition 2024 support.
 
 **Issue**: Tauri dev fails on macOS
 
