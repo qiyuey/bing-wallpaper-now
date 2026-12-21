@@ -19,6 +19,15 @@ cargo +1.94.0 check --manifest-path src-tauri/Cargo.toml --locked --all-targets
 CI and release builds use stable Rust. Recheck the minimum when updating
 dependencies, including those selected by target-specific features.
 
+## macOS menu bar
+
+The macOS target uses the same `tray-icon` version as Tauri. Its
+`Icon::from_rgba_with_scale` keeps the 44×44 template at a logical size of
+18×18 points. Tauri's default RGBA conversion drops that density information.
+When upgrading Tauri, check that the tray dependency still resolves to a
+single version and run `npm run test:e2e:native` on macOS. The test reads the
+actual AppKit image size and template flag before hiding the test icon.
+
 ## Image codecs
 
 `image` disables default features and enables only `jpeg` and `png`:
