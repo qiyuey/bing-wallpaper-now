@@ -7,24 +7,17 @@
     "node": ">=26",
     "npm": ">=12"
   },
-  "packageManager": "npm@12.2.2",
+  "packageManager": "npm@12.2.3",
   "allowScripts": {
     "esbuild": true,
     "fsevents": true
   },
   "overrides": {
-    "flat-cache@>=4.0.0 <5.0.0-0": "4.0.1",
-    "micromark-util-character@>=2.0.0 <3.0.0-0": "2.1.1",
-    "micromark-util-symbol@>=2.0.0 <3.0.0-0": "2.0.1",
-    "micromark-util-types@>=2.0.0 <3.0.0-0": "2.0.3",
-    "markdownlint@0.42.0": {
-      "re2js": "2.10.0"
-    },
     "micromark-extension-math@3.1.0": {
       "katex": "0.19.1"
     },
-    "markdownlint-cli@^0.50.0": {
-      "minimatch": "11.0.9"
+    "markdownlint@0.42.2": {
+      "re2js": "2.11.0"
     }
   },
   "scripts": {
@@ -64,34 +57,34 @@
     "test:browser:install": "playwright install chromium"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.5",
-    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-window": "^2.5.3"
+    "react-window": "^2.5.7"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@tauri-apps/cli": "^2.12.5",
-    "@testing-library/jest-dom": "^7.0.1",
+    "@playwright/test": "^1.66.1",
+    "@tauri-apps/cli": "^2.13.1",
+    "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/pngjs": "^6.0.5",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "@vitest/browser-playwright": "^5.1.0",
-    "@vitest/coverage-v8": "^5.1.0",
-    "jsdom": "^31.0.1",
-    "markdownlint-cli": "^0.50.0",
-    "oxfmt": "^0.79.0",
-    "oxlint": "^1.94.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/browser-playwright": "^5.1.2",
+    "@vitest/coverage-v8": "^5.1.2",
+    "jsdom": "^31.3.0",
+    "markdownlint-cli": "^0.50.1",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
     "pngjs": "^7.0.0",
-    "typescript": "^7.0.2",
-    "vite": "8.3.8",
-    "vitest": "^5.1.0"
+    "typescript": "^7.1.2",
+    "vite": "8.4.4",
+    "vitest": "^5.1.2"
   }
 }

@@ -1,24 +1,23 @@
 # Rust dependency decisions
 
-Reviewed on 2026-09-24.
+Dependency versions reviewed on 2026-12-21.
 
 ## Minimum Rust version
 
-The application declares Rust 1.90 in `src-tauri/Cargo.toml`. Rust 1.90 is also
-the highest declared requirement in the locked dependency graphs for macOS
-Apple Silicon and Windows x64 and ARM64. Tauri 2.12.6 declares Rust 1.90,
-`notify-rust 4.19.0` declares 1.89, and `image 0.25.10` declares 1.88.
-Edition 2024 requires Rust 1.85.
+The application requires Rust 1.94. Both
+[`tauri-plugin-dialog 2.9.0`](https://docs.rs/crate/tauri-plugin-dialog/2.9.0/source/Cargo.toml)
+and its dependency `tauri-plugin-fs 2.8.0` declare this minimum on macOS
+Apple Silicon and Windows x64 and ARM64. Tauri 2.13.1 and `tauri-build 2.8.1`
+require Rust 1.92. Edition 2024 requires Rust 1.85.
 
-Check the minimum toolchain locally with:
+Run the following check on each supported platform to verify the minimum toolchain.
 
 ```bash
-cargo +1.90.0 check --manifest-path src-tauri/Cargo.toml --locked --all-targets
+cargo +1.94.0 check --manifest-path src-tauri/Cargo.toml --locked --all-targets
 ```
 
-CI and release builds continue to use stable Rust. The minimum version is a
-compatibility declaration, not a pinned development toolchain. Recheck it when
-updating dependencies; a newer stable build alone does not verify the minimum.
+CI and release builds use stable Rust. Recheck the minimum when updating
+dependencies, including those selected by target-specific features.
 
 ## Image codecs
 
@@ -49,7 +48,7 @@ runtime state, index serialization, UI timestamps, date keys, and tests.
 
 | Area | Possible Jiff mapping | Compatibility requirement |
 | --- | --- | --- |
-| UTC index `last_updated` | `Timestamp` with Serde | Read existing v4/v5 RFC 3339 timestamps; retain the existing schema |
+| UTC index `last_updated` | `Timestamp` with Serde | Read existing v4/v5/v6 RFC 3339 timestamps; retain the existing schema |
 | In-memory last update time | `Timestamp`, converted to system zone when needed | Compare local calendar dates, not elapsed 24-hour intervals |
 | Runtime timestamp strings | RFC 3339 parsing and explicit formatting | Accept existing offsets and fractional seconds; preserve the persisted format contract |
 | Next-day 00:05 scheduler | Civil date plus explicit time-zone disambiguation | Define behavior for skipped and repeated local times |
@@ -79,7 +78,7 @@ libraries. No size or speed advantage is established without a prototype.
 
 ### Acceptance criteria for a future migration
 
-1. Preserve index v4/v5 and runtime-state read/write compatibility, including
+1. Preserve v4/v5 index import, v6 index read/write and runtime-state compatibility, including
    non-UTC offsets, fractional seconds, invalid values, and future timestamps.
 2. Test ordinary midnight, DST gaps/folds, and a skipped calendar date using
    explicit zones and fixed instants, independent of the host's current time.
