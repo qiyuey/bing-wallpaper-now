@@ -136,9 +136,9 @@ BING_TEST=1 cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignore
 
 - Pull requests and pushes to `main` run web flows alongside frontend checks,
   macOS Rust tests and Windows compilation checks.
-- `Desktop regression` runs visual comparisons and live Bing checks daily at
-  03:17 UTC. Manual dispatch also runs native and offline Rust tests on macOS
-  arm64, Windows x64 and Windows ARM64.
+- By default, manual runs of `Desktop regression` include visual comparisons,
+  live Bing checks, and native and offline Rust tests on macOS arm64, Windows
+  x64 and Windows ARM64. Set `visual_only` to run just the visual checks.
 - Release tags require web flows and the three native jobs before creating a
   GitHub release. Live Bing and visual jobs run separately. Before each upload,
   `scripts/verify-macos-bundle.sh` checks the signed app, DMG and updater archive.

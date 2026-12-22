@@ -172,7 +172,7 @@ bing-wallpaper-now/
 │   └── Info.plist                   # macOS bundle config (LSUIElement etc.)
 ├── .github/workflows/               # CI/CD
 │   ├── ci.yml                       # PR/push frontend, web E2E and Rust checks
-│   ├── regression.yml               # Scheduled, manual and native release checks
+│   ├── regression.yml               # Manual regression and native release checks
 │   └── release.yml                  # Tag-triggered release builds
 ├── .agents/skills/                  # Codex project skills
 │   ├── bump-version/               # Version bump workflow
@@ -410,7 +410,7 @@ Verify these paths after structural refactoring or event-related changes:
 
 **Desktop regression** (`.github/workflows/regression.yml`)
 
-- Daily visual comparisons and live Bing tests run independently of releases.
+- Visual comparisons and live Bing tests run manually.
 - Manual runs and release tags cover macOS arm64 and Windows x64/ARM64
   with offline Cargo tests and an isolated native application.
 

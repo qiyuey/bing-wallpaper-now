@@ -11,8 +11,6 @@ on:
         description: Capture candidate screenshots for review instead of comparing them
         type: boolean
         default: false
-  schedule:
-    - cron: "17 3 * * *"
   workflow_call:
 
 permissions:
@@ -82,7 +80,7 @@ jobs:
 
   native:
     name: Native startup and migration (${{ matrix.runner }})
-    if: github.event_name != 'schedule' && !inputs.visual_only
+    if: ${{ !inputs.visual_only }}
     strategy:
       fail-fast: false
       matrix:
